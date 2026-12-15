@@ -39,6 +39,7 @@ import {
 } from "./protocol";
 import { offerPeer, waitForWritable, type Peer } from "./rtc";
 import { wakeControl } from "./wake";
+import { availableName, sampleFiles } from "./sample";
 import { Signal } from "./signaling";
 
 // Per-transfer credit state, live only while serving a file (see the flow-control
@@ -106,6 +107,9 @@ export function mountSender(root: HTMLElement): void {
   let shareId = "";
   let tokens: Record<Level, string> | null = null;
   let live = false;
+  let sample = false;
+  let blank: Document | null = null;
+  let sampleFallback = false;
   let openingTimer = 0;
   let destructAt = 0;
   let destructTimer = 0;
@@ -220,7 +224,7 @@ export function mountSender(root: HTMLElement): void {
   filesButton.onclick = () => {
     filesButton.setAttribute("aria-expanded", "true");
     updateStage();
-    addFiles.focus();
+    (sample ? done : addFiles).focus();
   };
   done.onclick = () => {
     filesButton.setAttribute("aria-expanded", "false");
@@ -235,6 +239,7 @@ export function mountSender(root: HTMLElement): void {
     liveName, filesButton, linksBox,
   ]);
 
+  const demo = el("button", { class: "demo", onclick: startSample }, ["Try a sample share", icon("chev-r")]);
   const home = el("section", { class: "home" }, [
     el("h1", { class: "wordmark" }, ["Your tab", el("br"), "is the ", el("em", {}, ["drive."])]),
     el("p", { class: "intro" }, ["Share files until you close this tab."]),
@@ -256,9 +261,11 @@ export function mountSender(root: HTMLElement): void {
     openButton.hidden = timer.hidden = rename.hidden = live;
     done.hidden = !live;
     stageName.textContent = stageName.title = shareName;
-    if (live) sessionActions(addFolder, detailsButton, wake.button, destroyButton);
+    addFiles.hidden = sample;
+    if (sample) sessionActions(...(live ? [detailsButton, wake.button, destroyButton] : []));
+    else if (live) sessionActions(addFolder, detailsButton, wake.button, destroyButton);
     else if (!idle) sessionActions(addFolder, clearButton);
-    else sessionActions();
+    else sessionActions(demo);
   }
   updateStage();
 
@@ -355,7 +362,7 @@ export function mountSender(root: HTMLElement): void {
         el("div", { class: "file filerow" }, [
           el("span", { class: "name path ellipsis", title: entry.path }, [entry.path]),
           el("span", { class: "size" }, [fmtSize(entry.size)]),
-          el(
+          sample ? null : el(
             "button",
             {
               class: "mini rowdel",
@@ -373,22 +380,39 @@ export function mountSender(root: HTMLElement): void {
     openButton.disabled = live || signal !== null || collecting > 0;
   }
 
+  window.addEventListener("paste", (event) => {
+    if (signal || live || sample || event.defaultPrevented || document.querySelector("dialog[open]") ||
+        document.body.classList.contains("clean") ||
+        (event.target instanceof Element && event.target.closest("input,textarea,select,[contenteditable]"))) return;
+    const data = event.clipboardData;
+    if (!data) return;
+    const files = Array.from(data.files);
+    if (!files.length) {
+      const text = data.getData("text/plain");
+      if (!text) return;
+      files.push(new File([text], "Snippet.txt", { type: "text/plain" }));
+    }
+    event.preventDefault();
+    const names = new Set(staged.keys());
+    addStaged(files.map((file) => ({ file, path: availableName(file.name || "Clipboard", names) })));
+  });
+
   fileInput.addEventListener("change", () => {
     const files = fileInput.files ? [...fileInput.files] : [];
-    addStaged(files.map((file) => ({ path: file.name, file })));
+    if (!sample) addStaged(files.map((file) => ({ path: file.name, file })));
     fileInput.value = "";
   });
 
   dirInput.addEventListener("change", () => {
     const files = dirInput.files ? [...dirInput.files] : [];
-    addStaged(files.map((file) => ({ path: file.webkitRelativePath || file.name, file })));
+    if (!sample) addStaged(files.map((file) => ({ path: file.webkitRelativePath || file.name, file })));
     dirInput.value = "";
   });
 
   // The whole page is the drop target — the aperture lights up as the cue.
   window.addEventListener("dragover", (event) => {
     event.preventDefault();
-    if (!event.dataTransfer?.types.includes("Files")) return;
+    if (sample || !event.dataTransfer?.types.includes("Files")) return;
     if (!dropZone.classList.contains("over")) warpBurst();
     root.classList.add("dragging");
     prompt.textContent = "Release to add";
@@ -406,7 +430,7 @@ export function mountSender(root: HTMLElement): void {
     root.classList.remove("dragging");
     dropZone.classList.remove("over");
     prompt.textContent = "Drop files here";
-    if (!event.dataTransfer || document.querySelector("dialog[open]") || document.body.classList.contains("clean")) return;
+    if (sample || !event.dataTransfer || document.querySelector("dialog[open]") || document.body.classList.contains("clean")) return;
     warpBurst();
     const batch = collection;
     collecting++;
@@ -434,6 +458,37 @@ export function mountSender(root: HTMLElement): void {
     if (live) e.preventDefault();
   };
   window.addEventListener("beforeunload", unloadGuard);
+
+  function startSample(): void {
+    if (live || signal || sample || collecting || staged.size) return;
+    closeMenu();
+    // Reserve the tab within the user gesture, but never navigate a tab the
+    // user has repurposed while we wait for the signaling server.
+    try {
+      const tab = window.open("about:blank", "_blank");
+      if (tab) {
+        tab.opener = null;
+        blank = tab.document;
+      }
+    } catch { /* A blocked popup gets a regular link instead. */ }
+    sample = true;
+    shareName = "Night sky";
+    destructSelect.value = "0";
+    addStaged(sampleFiles().map((file) => ({ path: file.name, file })));
+    void openShare();
+  }
+
+  function finishSampleTab(open: boolean): boolean {
+    const doc = blank;
+    blank = null;
+    try {
+      const tab = doc?.defaultView;
+      if (!tab || tab.closed || tab.document !== doc || tab.location.href !== "about:blank") return false;
+      if (open) tab.location.replace(linkFor("download"));
+      else tab.close();
+      return true;
+    } catch { return false; }
+  }
 
   async function openShare(): Promise<void> {
     if (live || signal || collecting || !staged.size) return;
@@ -466,6 +521,7 @@ export function mountSender(root: HTMLElement): void {
       live = true;
       openButton.replaceChildren("Start sharing", icon("arrow"));
       liveName.textContent = shareName.trim() || "Shared files";
+      if (sample) sampleFallback = !finishSampleTab(true);
       updateStage();
       renderLinks();
       renderPeers();
@@ -553,6 +609,12 @@ export function mountSender(root: HTMLElement): void {
       el("div", { class: "permission" }, ["Anyone with the link ", picker]),
       el("div", { class: "actions" }, [copy]),
     );
+    if (sampleFallback) {
+      linksBox.append(el("p", { class: "notice" }, [
+        el("a", { class: "sample-link", href: linkFor("download"), target: "_blank", rel: "noopener" },
+          ["Open sample in a new tab ↗"]),
+      ]));
+    }
   }
 
   function renderPeers(): void {
@@ -921,7 +983,9 @@ export function mountSender(root: HTMLElement): void {
     if (destructTimer) window.clearTimeout(destructTimer);
     if (countdownTimer) window.clearInterval(countdownTimer);
     destructAt = 0;
-    if (wipeFiles) {
+    if (sample) finishSampleTab(false);
+    if (wipeFiles || sample) {
+      sample = sampleFallback = false;
       collection++;
       collecting = 0;
       shareName = "Shared files";
