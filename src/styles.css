@@ -596,3 +596,6 @@ main.collapse { opacity: 0; }
   .timer select { font-size: 14px; padding-right: 16px; }
   .staged-pages + .actions { flex-wrap: wrap; }
 }
+
+.share .notice { margin: 12px 0 0; font-size: 16px; }
+.sample-link { display: inline-flex; align-items: center; color: var(--cool); min-height: 44px; }

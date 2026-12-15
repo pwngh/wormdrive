@@ -574,6 +574,36 @@ try {
   await victim.close();
   await evil.close();
 
+  // Clipboard content must stay in review. Even a late file picker event
+  // must never add real files to an automatically opened sample.
+  const demo = await browser.newPage();
+  await demo.goto(ORIGIN);
+  await demo.evaluate(() => {
+    window.open = () => null;
+    for (const text of ["First", "Second"]) {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      document.body.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true }));
+    }
+  });
+  await demo.waitForFunction(hasRow, {}, "Snippet (2).txt");
+  if (!(await demo.$("#app[data-phase=staged] .open-share:enabled"))) throw new Error("paste bypassed staging");
+  ok("pasting twice kept both snippets for review");
+  await demo.click(".menu-toggle");
+  await demo.click(".clear-files");
+  await demo.click(".menu-toggle");
+  await demo.click(".demo");
+  const fallback = await demo.waitForSelector(".sample-link", { visible: true });
+  const sampleDrive = await browser.newPage();
+  await sampleDrive.goto(await fallback.evaluate((a) => a.href));
+  await sampleDrive.waitForFunction(hasRow, {}, "Orbit.svg");
+  await (await demo.$("input[type=file][multiple]")).uploadFile(join(fixtures, "secret.bin"));
+  if (await demo.evaluate(hasRow, "secret.bin") || (await sampleDrive.$$(".filerow")).length !== 4)
+    throw new Error("sample included non-sample files");
+  ok("blocked popup offered a real sample containing only the four generated files");
+  await sampleDrive.close();
+  await demo.close();
+
   await browser.close();
   cleanup();
   console.log(`all e2e smoke tests passed (${passed} checks)`);
