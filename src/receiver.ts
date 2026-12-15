@@ -44,7 +44,7 @@ import {
 } from "./protocol";
 import { answerPeer } from "./rtc";
 import { Signal } from "./signaling";
-import { renderPreview, releasePreviewResources } from "./viewers";
+import { renderPreview } from "./viewers";
 import { previewFits } from "./viewers/budget";
 import { createZip, ZipStream, type ZipEntry, type ZipWrite } from "./zip";
 
@@ -1228,6 +1228,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (!level || list.length === 0 || start < 0) return;
     let index = start;
     let token = 0;
+    let preview: AbortController | undefined;
     const restoreFocus = rowNodes[selected] ?? null;
 
     const kindChip = el("span", { class: "kind" });
@@ -1271,6 +1272,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
 
     closeViewer = () => {
       overlay.hidden = true;
+      overlay.onclick = null;
       overlayOpen = false;
       document.body.classList.remove("noscroll");
       header.inert = false;
@@ -1279,16 +1281,16 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       // the now-detached body or create object URLs after the release below.
       token++;
       body.replaceChildren();
-      releasePreviewResources();
+      preview?.abort();
       document.removeEventListener("keydown", onKeys);
       closeViewer = () => {};
       syncViewer = () => {};
       (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? searchInput).focus();
     };
     closeButton.addEventListener("click", () => closeViewer());
-    overlay.addEventListener("click", (e) => {
+    overlay.onclick = (e) => {
       if (e.target === overlay) closeViewer();
-    });
+    };
 
     // Listen on document, not the overlay: focus can land on <body> (tab
     // switch, backdrop click) and the viewer keys must keep working.
@@ -1345,7 +1347,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       const name = basename(entry.path);
       const mine = ++token;
 
-      releasePreviewResources();
+      preview?.abort();
       body.replaceChildren();
       note.textContent = "";
       bar.style.width = "0%";
@@ -1369,6 +1371,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         note.textContent = "This file is too large for an inline preview.";
         return;
       }
+      preview = new AbortController();
+      const { signal } = preview;
       const instant = blobCache.has(entry.path);
       progress.hidden = instant;
       if (!instant) body.append(skeletonFor(entry.kind));
@@ -1377,8 +1381,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         .then((result) => {
           if (mine !== token) return; // user already moved on
           progress.hidden = true;
-          body.replaceChildren();
-          return renderPreview(body, entry.kind, name, result.blob);
+          const mount = el("div", { class: "overlay-body" });
+          body.replaceChildren(mount);
+          return renderPreview(mount, entry.kind, name, result.blob, signal);
         })
         .then(() => {
           if (mine !== token) return;

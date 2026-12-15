@@ -1,46 +1,32 @@
-/**
- * @pwngh/wormdrive
- *
- * Copyright (c) Preston Neal
- *
- * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
- *
- * @license MIT
- */
-
-// Spreadsheet parsing runs here, off the main thread. The workbook comes from an
-// untrusted peer, so doing XLSX.read in a worker means a malformed/pathological
-// file can hang (or be terminated by the caller) without freezing the receiver's
-// UI. Only pre-rendered HTML strings cross back to the main thread.
 import * as XLSX from "xlsx";
+import { createZip } from "../zip";
+import { checkArchive } from "./budget";
 
-// Post a result back to the main thread. The cast exists because the worker
-// build sees the DOM-less core lib types, where `self` is not typed as a
-// DedicatedWorkerGlobalScope and so lacks `postMessage`; narrowing here keeps
-// that one assertion contained instead of leaking through every call site.
-const post = (message: unknown): void =>
-  (self as unknown as { postMessage(m: unknown): void }).postMessage(message);
-
-// Request is the raw workbook bytes (transferred as an ArrayBuffer); reply is
-// either { sheetNames, html } with one pre-rendered HTML string per sheet, or
-// { error } on a parse failure. Errors are reported as data rather than thrown
-// so the receiver can show a message instead of seeing the worker die silently.
-self.onmessage = (e: MessageEvent): void => {
+self.onmessage = async ({ data }: MessageEvent<ArrayBuffer>) => {
   try {
-    const wb = XLSX.read(new Uint8Array(e.data as ArrayBuffer), { type: "array" });
-    const html: Record<string, string> = {};
-    for (const name of wb.SheetNames) {
-      const sheet = wb.Sheets[name];
-      // One pathological sheet must not lose the rest of the workbook.
-      try {
-        html[name] = sheet ? XLSX.utils.sheet_to_html(sheet, { header: "", footer: "" }) : "";
-      } catch {
-        html[name] = "";
-      }
+    const entries = await checkArchive(data);
+    const book = XLSX.read(entries ? createZip(entries) : new Uint8Array(data), {
+      type: "array", cellHTML: false, cellFormula: false, sheetRows: 501,
+    });
+    if (!book.SheetNames.length || book.SheetNames.length > 16) throw new Error();
+    const sheets = [];
+    let cells = 0;
+    let characters = 0;
+    for (const name of book.SheetNames) {
+      if (name.length > 255) throw new Error();
+      const sheet = book.Sheets[name];
+      if (!sheet) continue;
+      const range = XLSX.utils.decode_range(sheet["!ref"] ?? "A1");
+      if (range.e.r >= 500 || range.e.c >= 64 || sheet["!fullref"]) throw new Error();
+      cells += (range.e.r + 1) * (range.e.c + 1);
+      if (cells > 10_000) throw new Error();
+      const html = XLSX.utils.sheet_to_html(sheet, { header: "", footer: "" });
+      characters += html.length;
+      if (characters > 1_000_000) throw new Error();
+      sheets.push({ name, html });
     }
-    post({ sheetNames: wb.SheetNames, html });
-  } catch (err) {
-    post({ error: err instanceof Error ? err.message : "spreadsheet parse failed" });
+    self.postMessage(sheets.length ? sheets : null);
+  } catch {
+    self.postMessage(null);
   }
 };

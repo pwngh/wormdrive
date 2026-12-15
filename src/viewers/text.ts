@@ -75,13 +75,14 @@ const AUTO_DETECT_CAP = 100 * 1024; // auto-detection is O(n * languages); keep 
  * stall the viewer on a large file. The TEXT_PREVIEW_CAP slice keeps even a huge
  * file from being fully decoded into the DOM — this is a preview, not the download.
  */
-export async function renderText(container: HTMLElement, name: string, blob: Blob): Promise<void> {
+export async function renderText(container: HTMLElement, name: string, blob: Blob, signal: AbortSignal): Promise<void> {
   const truncated = blob.size > TEXT_PREVIEW_CAP;
   const slice = truncated ? blob.slice(0, TEXT_PREVIEW_CAP) : blob;
   // A byte-offset slice can cut a multi-byte UTF-8 char, leaving a trailing
   // U+FFFD; drop it on the truncated path so the preview doesn't end in "�".
   const text = truncated ? (await slice.text()).replace(/�$/, "") : await slice.text();
 
+  signal.throwIfAborted();
   const e = ext(name);
   // Dockerfile has no extension, so it's matched by full filename rather than via LANG.
   // Anything not in LANG falls through to the raw extension, which hljs.getLanguage
@@ -89,7 +90,9 @@ export async function renderText(container: HTMLElement, name: string, blob: Blo
   const lang = Object.hasOwn(LANG, e) ? LANG[e] : (name.toLowerCase() === "dockerfile" ? "dockerfile" : e);
 
   const code = el("code");
-  if (lang && hljs.getLanguage(lang)) {
+  if (text.length > AUTO_DETECT_CAP || text.split(/\r?\n/).some((line) => line.length >= 4096)) {
+    code.textContent = text;
+  } else if (lang && hljs.getLanguage(lang)) {
     // hljs escapes input; its output is safe to assign to innerHTML.
     code.innerHTML = hljs.highlight(text, { language: lang }).value;
   } else if (blob.size <= AUTO_DETECT_CAP) {
