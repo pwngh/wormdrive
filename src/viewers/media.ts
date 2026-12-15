@@ -19,36 +19,40 @@
 
 import { el } from "../dom";
 import { ext } from "../manifest";
-import { trackUrl } from "./index";
 
 // Extensions routed to <audio> instead of <video>. Container formats like ogg/m4a
 // can hold either stream, so we resolve the ambiguous ones to audio here; anything
 // not in this set falls through to <video>, which also handles bare video files.
 const AUDIO_EXT = new Set(["mp3", "wav", "ogg", "oga", "m4a", "flac", "aac", "opus"]);
 
-/**
- * Mount an image preview. The object URL is registered with trackUrl so the
- * viewer's teardown can revoke it; leaking it would pin the decrypted blob in
- * memory past the point where the transfer is meant to be gone.
- */
-export function renderImage(container: HTMLElement, blob: Blob): void {
-  const url = trackUrl(URL.createObjectURL(blob));
-  container.append(el("img", { class: "imgview", src: url, alt: "preview" }));
-}
-
-/**
- * Mount an audio or video preview, choosing the element by extension since the
- * blob's MIME type is not reliably present on a received transfer. As with images,
- * the object URL is tracked so it can be revoked on teardown and the decrypted
- * payload doesn't outlive the view.
- */
-export function renderMedia(container: HTMLElement, name: string, blob: Blob): void {
-  const url = trackUrl(URL.createObjectURL(blob));
-  const isAudio = AUDIO_EXT.has(ext(name));
-  const node = el(isAudio ? "audio" : "video", {
-    class: "mediaview",
-    src: url,
-    controls: "",
-  });
+export function renderMedia(
+  container: HTMLElement, name: string, kind: "image" | "media", blob: Blob, signal: AbortSignal,
+): void {
+  signal.throwIfAborted();
+  const url = URL.createObjectURL(blob);
+  const node = kind === "image"
+    ? el("img", { class: "imgview", alt: name })
+    : el(AUDIO_EXT.has(ext(name)) ? "audio" : "video", { class: "mediaview", controls: true });
+  function release(): void {
+    node.onerror = node.onload = null;
+    node.removeAttribute("src");
+    if (node instanceof HTMLMediaElement) node.load();
+    URL.revokeObjectURL(url);
+  }
+  node.onerror = () => {
+    release();
+    container.textContent = ext(name) === "svg"
+      ? "This SVG could not be displayed as an image. Ask for a PNG export."
+      : "Your browser could not display this file.";
+  };
+  if (node instanceof HTMLImageElement) {
+    node.onload = () => {
+      if (node.naturalWidth * node.naturalHeight <= 32_000_000) return;
+      release();
+      container.textContent = "This image is too large to preview. Ask for a smaller copy.";
+    };
+  }
+  signal.addEventListener("abort", release, { once: true });
+  node.src = url;
   container.append(node);
 }
