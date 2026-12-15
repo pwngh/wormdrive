@@ -13,6 +13,7 @@
 // as the file server for connected peers over WebRTC data channels. All
 // permission and destruction decisions are made (and enforced) here.
 
+import { connectionButton, peerReport, showConnection, Traffic } from "./connection";
 import { confirmAction } from "./confirm";
 import { copyText, el, flash, fmtSize, randomId, safeEqual } from "./dom";
 import { warpBurst, isPaused } from "./fx/blackhole";
@@ -63,6 +64,8 @@ interface PeerCtx {
   dc: RTCDataChannel | null;
   level: Level | null;
   busy: boolean;
+  traffic: Traffic;
+  report?: ReturnType<typeof peerReport>;
   // Whether this receiver advertised ack-based flow control in its `hello`.
   flowControl: boolean;
   pages: boolean;
@@ -212,7 +215,7 @@ export function mountSender(root: HTMLElement): void {
   ]);
 
   const linksBox = el("div", { class: "share" });
-  const peersBox = el("div", { class: "peers" });
+  let peerNumber = 0;
   const statusLine = el("p", { class: "status-detail", "aria-live": "polite" });
   const wake = wakeControl(showNotice);
   const destroyButton = confirmAction("End share", "The link will close for everyone. Saved files stay on their devices.", () => {
@@ -231,8 +234,11 @@ export function mountSender(root: HTMLElement): void {
     updateStage();
     filesButton.focus();
   };
-  const connection = () => showSheet("Connection", el("div", {}, [peersBox, statusLine]));
-  const detailsButton = el("button", { onclick: connection }, ["Connection", icon("chev-r")]);
+  const connection = () => showConnection(
+    () => [...peers.values()].flatMap((ctx) => ctx.level && ctx.report ? [ctx.report] : []),
+    statusLine,
+  );
+  const detailsButton = connectionButton(connection);
   const meter = el("button", { class: "meter", "aria-label": "Connection details", onclick: connection });
   const livePanel = el("section", { class: "live-panel", hidden: true }, [
     el("div", { class: "status" }, [el("b"), "Live", clock]),
@@ -617,29 +623,25 @@ export function mountSender(root: HTMLElement): void {
     }
   }
 
+  let meterTimer = 0;
   function renderPeers(): void {
-    peersBox.replaceChildren();
-    const granted = [...peers.values()].filter((ctx) => ctx.dc);
-    const online = granted.filter((ctx) => ctx.level).length;
-    meter.replaceChildren(
-      el("strong", {}, [String(online)]),
-      el("span", { class: "meter-note" }, [online === 1 ? "peer connected" : "peers connected"]),
-    );
-    if (granted.length === 0) {
-      peersBox.append(el("p", { class: "dim" }, ["No one connected yet."]));
-      return;
+    window.clearTimeout(meterTimer);
+    if (!live) return;
+    const online = [...peers.values()].filter((ctx) => ctx.level);
+    const active = online.flatMap(({ traffic }) => traffic.active ? [traffic.active] : []);
+    const single = active.length === 1 ? active[0] : undefined;
+    let value = String(online.length);
+    let note = online.length === 1 ? "peer connected" : "peers connected";
+    if (single) {
+      value = Math.floor(100 * single.sent / Math.max(1, single.size)) + "%";
+      note = fmtSize(single.sent) + " sent";
+    } else if (active.length) {
+      value = String(active.length);
+      note = "transfers";
     }
-    for (const ctx of granted) {
-      peersBox.append(
-        el("div", { class: "peerrow" }, [
-          el("span", { class: "dot live" }),
-          el("span", { class: "mono" }, [`peer ${ctx.id.slice(0, 6)}`]),
-          ctx.level
-            ? el("span", { class: `chip chip-${ctx.level}` }, [LEVEL_LABEL[ctx.level]])
-            : el("span", { class: "dim" }, ["authenticating…"]),
-        ]),
-      );
-    }
+    meter.replaceChildren(el("strong", {}, [value]), el("span", { class: "meter-note" }, [note]));
+    meter.setAttribute("aria-label", value + " " + note + ". Connection details");
+    if (active.length) meterTimer = window.setTimeout(renderPeers, 250);
   }
 
   let statusText = "Keep this tab open.";
@@ -664,7 +666,7 @@ export function mountSender(root: HTMLElement): void {
     // Keep the local ceiling even across relay restarts.
     if (!signal || peers.has(peerId) || peers.size >= 32) return;
     const peer = offerPeer(signal, peerId, ice);
-    const ctx: PeerCtx = { id: peerId, peer, dc: null, level: null, busy: false, flowControl: false, pages: false, flow: null };
+    const ctx: PeerCtx = { id: peerId, peer, traffic: new Traffic(), dc: null, level: null, busy: false, flowControl: false, pages: false, flow: null };
     peers.set(peerId, ctx);
     const release = () => {
       if (peers.get(peerId) === ctx) dropPeer(peerId);
@@ -691,14 +693,21 @@ export function mountSender(root: HTMLElement): void {
   function dropPeer(peerId: string): void {
     const ctx = peers.get(peerId);
     if (!ctx) return;
+    ctx.level = null;
     peers.delete(peerId);
     window.clearTimeout(ctx.handshake);
     ctx.peer.close();
     renderPeers();
   }
 
+  const encoder = new TextEncoder();
   function sendCtl(ctx: PeerCtx, msg: SenderToReceiver): void {
     if (ctx.dc?.readyState !== "open") return;
+    const channel = ctx.dc;
+    const send = (frame: string) => {
+      channel.send(frame);
+      ctx.traffic.control += encoder.encode(frame).byteLength;
+    };
     try {
       if (msg.t === "grant" || msg.t === "manifest") {
         const frames = snapshotFrames(msg, ctx.pages, ctx.peer.pc.sctp?.maxMessageSize ?? CHUNK_SIZE);
@@ -708,9 +717,9 @@ export function mountSender(root: HTMLElement): void {
           window.setTimeout(() => dropPeer(ctx.id), DENY_DROP_MS);
           return;
         }
-        for (const frame of frames) ctx.dc.send(frame);
+        for (const frame of frames) send(frame);
       } else {
-        ctx.dc.send(JSON.stringify(msg));
+        send(JSON.stringify(msg));
       }
     } catch {
       dropPeer(ctx.id);
@@ -752,6 +761,13 @@ export function mountSender(root: HTMLElement): void {
       }
       window.clearTimeout(ctx.handshake);
       ctx.level = granted;
+      const name = "Peer " + String(++peerNumber).padStart(2, "0");
+      ctx.report = peerReport(name, granted, ctx.peer.pc, ctx.traffic, () => {
+        if (peers.get(ctx.id) !== ctx) return;
+        closeMenu();
+        disconnectPeer(ctx);
+        renderPeers();
+      });
       ctx.flowControl = msg.flow === true;
       ctx.pages = msg.pages === true;
       sendCtl(ctx, {
@@ -786,9 +802,16 @@ export function mountSender(root: HTMLElement): void {
       }
       ctx.busy = true;
       try {
+        const prefetch = msg.intent === "preview" && msg.prefetch === true;
+        if (!prefetch) {
+          ctx.traffic.active = { path: msg.path, size: file.size, sent: 0, started: performance.now() };
+          renderPeers();
+        }
         await serveFile(ctx, msg.id, msg.path, file);
       } finally {
         ctx.busy = false;
+        ctx.traffic.active = null;
+        if (peers.get(ctx.id) === ctx) renderPeers();
       }
       return;
     }
@@ -854,6 +877,12 @@ export function mountSender(root: HTMLElement): void {
         }
         dc.send(chunk);
         sent += chunk.byteLength;
+        if (ctx.traffic.active) {
+          ctx.traffic.active.sent = sent;
+          ctx.traffic.files += chunk.byteLength;
+        } else {
+          ctx.traffic.prefetch += chunk.byteLength;
+        }
         if (flow) flow.sent = sent;
       }
       sendCtl(ctx, { t: "file-eof", id });
@@ -936,28 +965,25 @@ export function mountSender(root: HTMLElement): void {
     return `· ends in ${mins}:${String(secs).padStart(2, "0")}`;
   }
 
+  // Revoke access before waiting for the ordered channel's last frame to flush.
+  function disconnectPeer(ctx: PeerCtx, ending = false): void {
+    peers.delete(ctx.id);
+    window.clearTimeout(ctx.handshake);
+    ctx.level = null;
+    const channel = ctx.dc;
+    if (channel?.readyState !== "open") return ctx.peer.close();
+    const timeout = window.setTimeout(() => ctx.peer.close(), 2000);
+    channel.onmessage = null;
+    channel.onclose = () => {
+      window.clearTimeout(timeout);
+      ctx.peer.close();
+    };
+    sendCtl(ctx, ending ? { t: "destroyed" } : { t: "deny", reason: "The sender disconnected this tab." });
+    channel.close();
+  }
+
   function destroyShare(reason: string): void {
-    for (const ctx of peers.values()) {
-      window.clearTimeout(ctx.handshake);
-      ctx.level = null;
-      const channel = ctx.dc;
-      if (channel?.readyState !== "open") {
-        ctx.peer.close();
-        continue;
-      }
-      // Closing the whole connection now can discard the final notice.
-      // Revoke access immediately, then give the ordered channel a bounded
-      // chance to finish closing even if signaling is already unavailable.
-      const timeout = window.setTimeout(() => ctx.peer.close(), 2000);
-      channel.onmessage = null;
-      channel.onclose = () => {
-        window.clearTimeout(timeout);
-        ctx.peer.close();
-      };
-      sendCtl(ctx, { t: "destroyed" });
-      channel.close();
-    }
-    peers.clear();
+    for (const ctx of peers.values()) disconnectPeer(ctx, true);
     teardown(true);
     // Access is already closed. Motion must never gate revocation.
     if (!isPaused()) {
@@ -996,7 +1022,8 @@ export function mountSender(root: HTMLElement): void {
     renderStaged();
     livePanel.hidden = true;
     linksBox.replaceChildren();
-    peersBox.replaceChildren();
+    window.clearTimeout(meterTimer);
+    peerNumber = 0;
     openButton.disabled = collecting > 0 || staged.size === 0;
     filesButton.setAttribute("aria-expanded", "false");
     liveName.textContent = "";

@@ -242,7 +242,7 @@ export type ReceiverToSender =
   // An older receiver omits it; the sender then streams without the credit gate
   // (its old behavior), so the two stay compatible across a deploy.
   | { t: "hello"; token: string; flow?: boolean; pages?: boolean }
-  | { t: "get"; id: number; path: string; rev?: number; intent: "preview" | "download" }
+  | { t: "get"; id: number; path: string; rev?: number; prefetch?: boolean; intent: "preview" | "download" }
   // Cumulative bytes the receiver has consumed (written/buffered) for transfer
   // `id` — the sender's credit signal. See creditExhausted / FLOW_WINDOW.
   | { t: "ack"; id: number; bytes: number }
