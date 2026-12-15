@@ -26,7 +26,9 @@ import { icon, kindIcon } from "./icons";
 import { basename, crumbs, listDir, type Row } from "./manifest";
 import {
   ACK_INTERVAL,
-  CHUNK_SIZE,
+  FLOW_WINDOW,
+  fitsChunk,
+  fitsInMemory,
   FLOW_STALL_MS,
   LEVEL_BLURB,
   LEVEL_LABEL,
@@ -35,7 +37,6 @@ import {
   levelAllows,
   PAGE_LIMIT,
   SnapshotBuffer,
-  validFileHeadSize,
   type FileEntry,
   type FileKind,
   type Level,
@@ -44,13 +45,17 @@ import {
 import { answerPeer } from "./rtc";
 import { Signal } from "./signaling";
 import { renderPreview, releasePreviewResources } from "./viewers";
+import { previewFits } from "./viewers/budget";
 import { createZip, ZipStream, type ZipEntry, type ZipWrite } from "./zip";
 
 interface Transfer {
   id: number;
   path: string;
   stale?: boolean;
-  expected: number;
+  expected: number; // -1 before the unique matching file-head
+  declaredSize: number;
+  frames: number;
+  pendingWrites: number;
   mime: string;
   chunks: ArrayBuffer[];
   /** When set, byte chunks are written here (streamed to disk) instead of being
@@ -269,6 +274,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       peer.close();
       signal.close();
       rejectAll(text);
+      blobCache.clear();
+      cacheBytes = 0;
       closeViewer();
       toolbar.hidden = true;
       hints.hidden = true;
@@ -311,20 +318,23 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       handleControl(msg);
       return;
     }
-    if (raw instanceof ArrayBuffer && inflight) {
+    if (raw instanceof ArrayBuffer) {
+      if (!inflight || !fitsChunk(inflight.expected, inflight.received, raw.byteLength)) {
+        return violation("unexpected file bytes.");
+      }
+      // Bound the count too: many tiny buffers cost more than their payload.
+      if (++inflight.frames > 8 + Math.ceil(inflight.expected / 16384)) {
+        return violation("too many file fragments.");
+      }
       inflight.received += raw.byteLength;
-      // Hard ceiling: never accept past the declared size (+ one chunk of
-      // slack). Catches both lying file-heads and chunks sent with no head
-      // at all (expected is still 0 then). Checked before the chunk is kept,
-      // so nothing over-limit is buffered or written to disk.
-      if (inflight.received > inflight.expected + CHUNK_SIZE) {
-        violation("transfer exceeded its declared size.");
-        return;
+      // Count pending disk writes locally. A remote sender may ignore credits.
+      if (inflight.sink && (inflight.received - inflight.consumed > FLOW_WINDOW || ++inflight.pendingWrites > 512)) {
+        return violation("too many pending disk writes.");
       }
       if (inflight.sink) {
         inflight.sink(raw, inflight.id);
       } else {
-        inflight.chunks.push(raw);
+        if (!inflight.stale) inflight.chunks.push(raw);
         // Buffered chunks count as consumed the instant they land in memory (no
         // disk to wait on), so acks keep pace with arrival and the sender never
         // throttles this path (it's holding the whole file anyway). The streaming
@@ -427,24 +437,22 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         break;
       }
       case "file-head":
-        if (inflight && inflight.id === msg.id) {
-          const cur = inflight; // narrowed const keeps its non-null type inside find()
-          armXferTimer(); // the sender responded; the transfer is alive
-          // The declared size is attacker-controlled and gates how much we
-          // buffer (see the ArrayBuffer ceiling), so it must not exceed what
-          // the validated manifest promised for this path — otherwise a tiny
-          // manifest entry could stream gigabytes and OOM the tab.
-          const entry = manifest.find((e) => e.path === cur.path);
-          if (!entry || !validFileHeadSize(msg.size, entry.size)) {
-            violation("file-head disagrees with the manifest.");
-            return;
+        if (!inflight || inflight.id !== msg.id) return violation("unexpected file head.");
+        {
+          const cur = inflight;
+          if (cur.expected !== -1 || msg.path !== cur.path || msg.size !== cur.declaredSize) {
+            return violation("file-head disagrees with the request.");
           }
+          armXferTimer();
           cur.expected = msg.size;
           cur.mime = typeof msg.mime === "string" ? msg.mime.slice(0, 200) : "";
         }
         break;
       case "file-eof":
-        if (inflight && inflight.id === msg.id) {
+        if (!inflight || inflight.id !== msg.id || inflight.received !== inflight.expected) {
+          return violation("incomplete transfer.");
+        }
+        {
           const done = inflight;
           inflight = null;
           clearXferTimer();
@@ -487,6 +495,13 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     priority: Priority,
     onProgress: Transfer["onProgress"] = noProgress,
   ): Promise<FetchResult> {
+    const entry = manifest.find((row) => row.path === path);
+    if (entry && intent === "preview" && !previewFits(entry.kind, entry.size)) {
+      return Promise.reject(new Error("This file is too large for an inline preview."));
+    }
+    if (!entry || !fitsInMemory([entry])) {
+      return Promise.reject(new Error("Too large to open in memory."));
+    }
     const hit = blobCache.get(path);
     if (hit) return Promise.resolve(hit);
 
@@ -540,12 +555,22 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (inflight || ended || !dc || dc.readyState !== "open") return;
     const item = queue.shift();
     if (!item) return;
+    const entry = manifest.find((row) => row.path === item.path);
+    if (!entry) {
+      item.reject(new Error("This file is no longer shared."));
+      if (!item.sink) pending.delete(item.path);
+      queueMicrotask(drain);
+      return;
+    }
     const id = nextId++;
     if (item.priority === "user") warpBurst();
     inflight = {
       id,
       path: item.path,
-      expected: 0,
+      expected: -1,
+      declaredSize: entry.size,
+      frames: 0,
+      pendingWrites: 0,
       mime: "",
       chunks: [],
       sink: item.sink,
@@ -556,7 +581,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       resolve: item.resolve,
       reject: item.reject,
     };
-    const rev = manifest.find((entry) => entry.path === item.path)?.rev;
+    const rev = entry.rev;
     dc.send(JSON.stringify({ t: "get", id, path: item.path, rev, intent: item.intent }));
     armXferTimer();
   }
@@ -568,11 +593,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     window.clearTimeout(xferTimer);
     xferTimer = window.setTimeout(() => {
       if (!inflight) return;
-      const dead = inflight;
-      inflight = null;
-      if (!dead.sink && !dead.stale) pending.delete(dead.path);
-      dead.reject(new Error("Transfer stalled — the sender stopped responding."));
-      drain();
+      // Do not reuse the byte stream after a timeout: delayed chunks have
+      // no IDs, so they could be mistaken for the next queued transfer.
+      fail("Transfer stalled. Reopen this link when the sender is online.");
     }, TRANSFER_STALL_MS);
   }
 
@@ -618,26 +641,27 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           .then(() => write(new Uint8Array(chunk)))
           .then(() => {
             consumed += len;
+            if (inflight?.id === id) {
+              inflight.consumed = consumed;
+              inflight.pendingWrites--;
+            }
             if (consumed - lastAck >= ACK_INTERVAL) {
               lastAck = consumed;
               sendAck(id, consumed);
             }
           });
-        // If a disk write fails (quota, the device removed, an I/O error), surface
-        // it: tear this transfer down so the outer promise rejects, inflight clears,
-        // and drain() resumes the queue — otherwise acks would freeze, the sender
-        // would stall, and the whole transfer engine would wedge. Guard on still
-        // being the active transfer so a write that rejects after an unrelated
-        // teardown can't fail a later one. (This also consumes the trailing
-        // rejection, which is why a bare .catch was here before.)
+        // Fail the save promptly but keep draining this transfer through
+        // its own EOF. No untagged bytes can bleed into the next request.
         chain.catch((err) => {
-          if (inflight && inflight.id === id) {
-            const dead = inflight;
-            inflight = null;
-            clearXferTimer();
-            dead.reject(err instanceof Error ? err : new Error("Disk write failed."));
-            drain();
-          }
+          if (!inflight || inflight.id !== id || !inflight.sink) return;
+          inflight.reject(err instanceof Error ? err : new Error("Disk write failed."));
+          inflight.sink = undefined;
+          inflight.stale = true;
+          inflight.consumed = inflight.received;
+          // New senders stop reading. Older ones ignore cancel and need
+          // credit to finish draining the ordered stream.
+          if (dc?.readyState === "open") dc.send(JSON.stringify({ t: "cancel", id }));
+          sendAck(id, inflight.consumed);
         });
       };
       const item: QueueItem = {
@@ -856,7 +880,13 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     close(): Promise<void>;
     abort(): Promise<void>;
   }
-  type SaveFilePicker = (opts: { suggestedName?: string }) => Promise<{ createWritable(): Promise<DiskWritable> }>;
+  interface SaveHandle {
+    createWritable(): Promise<DiskWritable>;
+    isSameEntry(other: SaveHandle): Promise<boolean>;
+  }
+  type SaveFilePicker = (opts: { suggestedName?: string }) => Promise<SaveHandle>;
+  class ClosingFile extends Error {}
+  const committing = new Set<SaveHandle>();
 
   function savePicker(): SaveFilePicker | undefined {
     return (window as unknown as { showSaveFilePicker?: SaveFilePicker }).showSaveFilePicker;
@@ -869,29 +899,66 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     return basename(cwd);
   }
 
-  async function runDownload(): Promise<void> {
+  function currentFile(file: FileEntry): string {
+    const current = manifest.find((entry) => entry.path === file.path);
+    if (!current || (file !== current && (file.rev === undefined || file.rev !== current.rev ||
+        file.size !== current.size || file.kind !== current.kind))) {
+      throw new Error("The folder changed. Select the files again.");
+    }
+    return file.path;
+  }
+
+  async function runDownload(single?: FileEntry, downloadNotice?: HTMLElement): Promise<void> {
     if (downloading || !level || !levelAllows(level, "download")) return;
-    const { files, prefix, filtered } = downloadScope();
+    const { files, prefix, filtered } = single
+      ? { files: [single], prefix: "", filtered: false }
+      : downloadScope();
     if (files.length === 0) return;
     downloading = true;
     downloadAllBtn.disabled = true;
     const setLabel = (text: string): void => {
       downloadAllBtn.replaceChildren(text);
+      if (single && downloadNotice) downloadNotice.textContent = text;
     };
     const picker = savePicker();
     try {
+      if (!picker && !fitsInMemory(files)) {
+        if (!single && files.length > 1) searchInput.focus();
+        throw new Error(files.length > 1
+          ? "This browser saves in memory. Filter by name or open a smaller folder to select up to 64 MiB."
+          : "This browser saves in memory. Use a browser with direct disk saving for files over 64 MiB.");
+      }
       if (picker) await streamToDisk(picker, files, prefix, filtered, setLabel);
       else await bundleInMemory(files, prefix, filtered, setLabel);
+      if (single && downloadNotice) downloadNotice.textContent = picker ? "Saved to disk." : "Download started.";
     } catch (err) {
       // A dismissed save dialog isn't a failure; anything else is worth showing
       // (unless a disconnect already replaced the message).
       if ((err as DOMException).name !== "AbortError" && !ended) {
         message.hidden = false;
-        message.textContent = `Download failed: ${(err as Error).message}`;
+        message.textContent = err instanceof ClosingFile
+          ? err.message
+          : `Download failed: ${(err as Error).message}`;
+        if (single && downloadNotice) downloadNotice.textContent = message.textContent;
       }
     } finally {
       downloading = false;
       if (!ended) updateDownloadAll();
+    }
+  }
+
+  // Network EOF can arrive while the last writes are still queued. Give
+  // each sequential disk operation its own deadline through final commit.
+  async function diskStep(operation: Promise<void>, closing = false): Promise<void> {
+    let timer = 0;
+    try {
+      await Promise.race([operation, new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(closing
+          ? new ClosingFile("Save unconfirmed. The file may still finish saving. Check the destination before retrying.")
+          : new Error("The disk stopped responding.")), FLOW_STALL_MS);
+      })]);
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
@@ -908,25 +975,37 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     const single = files.length === 1;
     const suggestedName = single ? safeName(basename(files[0]!.path)) : safeName(`${zipStem(filtered)}.zip`);
     const handle = await picker({ suggestedName });
+    for (const pending of committing) {
+      if (handle === pending || await handle.isSameEntry(pending)) {
+        throw new ClosingFile("That file is still being saved. Choose another destination.");
+      }
+    }
     const writable = await handle.createWritable();
+    const write: ZipWrite = (chunk) => diskStep(writable.write(chunk));
     try {
       if (single) {
         setLabel("Downloading…");
-        await streamFile(files[0]!.path, (chunk) => writable.write(chunk));
+        await streamFile(currentFile(files[0]!), write);
       } else {
-        const zip = new ZipStream((chunk) => writable.write(chunk));
+        const zip = new ZipStream(write);
         for (let i = 0; i < files.length; i += 1) {
           setLabel(`Downloading ${i + 1}/${files.length}…`);
           const file = files[i]!;
           await zip.addFile(file.path.slice(prefix.length), file.size);
-          await streamFile(file.path, (chunk) => zip.writeChunk(chunk));
+          await streamFile(currentFile(file), (chunk) => zip.writeChunk(chunk));
           await zip.closeFile();
         }
         await zip.finish();
       }
-      await writable.close();
+      // A close already in progress may still commit after the UI deadline.
+      // Only the underlying operation settling releases this destination.
+      const close = writable.close();
+      committing.add(handle);
+      await diskStep(close.finally(() => committing.delete(handle)), true);
     } catch (err) {
-      await writable.abort().catch(() => undefined); // discard the partial file
+      if (err instanceof ClosingFile) throw err;
+      // An abort can itself wait on the wedged write. Release the UI now.
+      void writable.abort().catch(() => undefined);
       throw err;
     }
   }
@@ -941,7 +1020,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   ): Promise<void> {
     if (files.length === 1) {
       setLabel("Downloading…");
-      const { blob } = await requestFile(files[0]!.path, "download", "user");
+      const { blob } = await requestFile(currentFile(files[0]!), "download", "user");
       saveBlob(blob, basename(files[0]!.path));
       return;
     }
@@ -949,7 +1028,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     for (let i = 0; i < files.length; i += 1) {
       setLabel(`Zipping ${i + 1}/${files.length}…`);
       const file = files[i]!;
-      const { blob } = await requestFile(file.path, "download", "user");
+      const { blob } = await requestFile(currentFile(file), "download", "user");
       entries.push({ name: file.path.slice(prefix.length), data: new Uint8Array(await blob.arrayBuffer()) });
     }
     saveBlob(new Blob([createZip(entries)], { type: "application/zip" }), `${zipStem(filtered)}.zip`);
@@ -1234,17 +1313,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         const entry = list[index];
         if (!entry) return;
         downloadButton.disabled = true;
-        requestFile(entry.path, "download", "user", onProgress)
-          .then(({ blob }) => {
-            saveBlob(blob, basename(entry.path));
-            progress.hidden = true;
-            downloadButton.disabled = false;
-          })
-          .catch((err: Error) => {
-            note.textContent = err.message;
-            progress.hidden = true;
-            downloadButton.disabled = false;
-          });
+        void runDownload(entry, note).finally(() => {
+          downloadButton.disabled = false;
+        });
       });
     }
 
@@ -1263,13 +1334,13 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       if (!stale.has(active.path)) return updatePosition();
       // Legacy senders have no revision number. Keep the viewer open but
       // fetch again because a same-size replacement is indistinguishable.
-      if (active.rev === undefined) show(index);
+      if (active.rev === undefined && !downloading) show(index);
       else closeViewer();
     };
 
     function show(next: number): void {
       const entry = list[next];
-      if (!entry) return;
+      if (!entry || downloading) return;
       index = next;
       const name = basename(entry.path);
       const mine = ++token;
@@ -1293,6 +1364,11 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         return;
       }
 
+      if (!previewFits(entry.kind, entry.size)) {
+        progress.hidden = true;
+        note.textContent = "This file is too large for an inline preview.";
+        return;
+      }
       const instant = blobCache.has(entry.path);
       progress.hidden = instant;
       if (!instant) body.append(skeletonFor(entry.kind));

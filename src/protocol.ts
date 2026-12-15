@@ -244,6 +244,7 @@ export type ReceiverToSender =
   // Cumulative bytes the receiver has consumed (written/buffered) for transfer
   // `id` — the sender's credit signal. See creditExhausted / FLOW_WINDOW.
   | { t: "ack"; id: number; bytes: number }
+  | { t: "cancel"; id: number }
   | { t: "destroy" };
 
 export type SenderToReceiver =
@@ -325,4 +326,24 @@ export class SnapshotBuffer {
     this.bytes = 0;
     return result;
   }
+}
+
+// The cache budget only limits retained previews. Enforce a separate budget
+// *before* requesting bytes, including when no writable file picker exists.
+const MiB = 1024 * 1024;
+export const MEMORY_DOWNLOAD_LIMIT = 64 * MiB;
+export function fitsInMemory(files: readonly FileEntry[]): boolean {
+  let total = files.length > 1 ? 22 : 0; // classic ZIP end record
+  for (const file of files) {
+    total += file.size;
+    if (files.length > 1) total += 76 + 2 * utf8.encode(file.path).length;
+    if (!Number.isSafeInteger(total) || total > MEMORY_DOWNLOAD_LIMIT) return false;
+  }
+  return true;
+}
+
+/** Ordered data frames carry no transfer ID. Only a validated head opens the
+ * byte interval, and EOF must land at its exact end, including empty files. */
+export function fitsChunk(expected: number, received: number, length: number): boolean {
+  return length > 0 && length <= CHUNK_SIZE && validFileHeadSize(received + length, expected);
 }
