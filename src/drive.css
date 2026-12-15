@@ -1,0 +1,180 @@
+/* Receiver. Keep file controls inside the same column as the sender's list. */
+.receiver-notice {
+  max-width: 38ch;
+  overflow-wrap: anywhere;
+}
+body[data-page="drive"] .receiver-notice {
+  margin: 14px 0;
+  font-size: 16px;
+}
+.toolbar, .toolbar .summary, .toolbar .actions { min-width: 0; }
+.toolbar .actions:has(.download-all[hidden]) { display: none; }
+.toolbar .download-all { max-width: 100%; }
+.toolbar .download-all span { overflow: hidden; text-overflow: ellipsis; }
+.toolbar .filerow {
+  flex: 1;
+  min-width: 0;
+  gap: 12px;
+  text-align: start;
+  border-radius: 8px;
+  color: var(--cool);
+  font-weight: 400;
+}
+.toolbar .filerow .name { text-align: start; }
+.toolbar .filerow.selected .name,
+.toolbar .filerow:focus-visible .name { color: var(--cool); }
+.toolbar .filerow.locked { cursor: default; }
+.toolbar .locked .name { color: #a1aab6; }
+.toolbar .crumbs {
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  gap: 10px;
+  color: var(--pale);
+  white-space: nowrap;
+}
+.toolbar .crumbs button, .toolbar .here {
+  max-width: 70%;
+  display: block;
+  flex: none;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.toolbar .crumbs button { color: var(--cool); }
+.toolbar .crumbs:not([hidden]) + .filetable { margin-top: 12px; }
+.toolbar .searchwrap input { font-size: 16px; }
+.toolbar .searchwrap input::-webkit-search-cancel-button { display: none; }
+.toolbar .searchwrap input:focus-visible { outline: 2px solid var(--cool); }
+@media (hover: hover) {
+  .toolbar .filerow:not(.locked):hover .name, .toolbar .crumbs button:hover { color: white; }
+}
+@media (hover: none) {
+  .menu .hints { display: none; }
+}
+
+/* Quick Look. Preview content scrolls separately from its actions. */
+dialog.overlay[open] {
+  display: flex;
+  flex-direction: column;
+  overscroll-behavior: contain;
+  text-align: start;
+}
+dialog.overlay:is([data-kind="sheet"], [data-kind="pdf"], [data-kind="doc"], [data-kind="code"]) {
+  width: min(94vw, 1100px);
+}
+.overlay-head h3 {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.overlay .actions { flex-wrap: wrap; padding-top: 0; }
+.overlay .actions, .overlay-head, .overlay .progress, .overlay .viewer-note { flex-shrink: 0; }
+.overlay-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.overlay .ovpos, .overlay .ovsize {
+  font-size: 15px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.overlay .ovnav:disabled { opacity: .38; cursor: default; }
+.overlay .viewer-note:empty { display: none; }
+.overlay .viewer-note {
+  max-width: 100%;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+.overlay .progress {
+  height: 3px;
+  margin-bottom: 14px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: #273141;
+}
+.overlay .bar {
+  width: 0;
+  height: 100%;
+  background: var(--cool);
+}
+.overlay > .overlay-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.overlay-body .row { margin-bottom: 12px; }
+.overlay-body .btn {
+  font-size: 15px;
+  max-width: 100%;
+  padding: 0 14px;
+  min-height: 42px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 20px;
+}
+.overlay-body .btn:not(.primary) {
+  background: #19212b;
+  color: var(--cool);
+}
+.overlay-body .btn:disabled { opacity: .55; }
+.overlay-body .codeview {
+  margin: 0;
+  padding: 18px;
+  overflow-x: auto;
+  border-radius: 14px;
+  background: #101721;
+  color: #e2e7ed;
+  font-size: 14px;
+  line-height: 1.6;
+  tab-size: 4;
+}
+.overlay-body code { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+.overlay-body .pdfpage {
+  display: block;
+  margin: auto;
+  max-width: 100%;
+  border-radius: 4px;
+  background: white;
+}
+.imgview, .mediaview {
+  display: block;
+  margin: auto;
+  max-width: 100%;
+  max-height: 55svh;
+  object-fit: contain;
+  border-radius: 14px;
+}
+.mediaview { width: 100%; }
+.sheetframe, .docframe {
+  display: block;
+  width: 100%;
+  height: 60svh;
+  border: 0;
+  border-radius: 14px;
+  background: #101721;
+}
+.skel { background: #19212b; border-radius: 8px; }
+.skel-box { aspect-ratio: 16 / 9; max-height: 55svh; }
+.skel-page { width: min(100%, 760px); aspect-ratio: 3 / 4; max-height: 60svh; margin: auto; }
+.skel-lines { display: grid; gap: 12px; padding: 8px 0; }
+.skel-line { height: 14px; }
+
+@media (max-width: 620px) {
+  .overlay .actions { gap: 12px; }
+  .overlay .overlay-head { margin-bottom: 16px; }
+  .overlay-nav { gap: 0; }
+  .overlay .ovpos { font-size: 13px; }
+  .overlay .ovsize { font-size: 14px; }
+  .overlay .actions:has(.overlay-nav:not([hidden])) .ovsize { order: 1; width: 100%; }
+  .overlay .actions .primary { font-size: 15px; padding: 0 17px; }
+}
+@media (max-height: 520px) {
+  dialog.overlay[open] { max-height: 100svh; padding-block: 7px; }
+  .overlay .actions, .overlay .overlay-head { margin-block: 4px; }
+  .overlay .actions .primary { min-height: 40px; }
+  .overlay .overlay-head h3 { font-size: 22px; }
+}

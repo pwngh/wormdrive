@@ -1,0 +1,13 @@
+/* Keep the static plate and the canvas in the same coordinate system.
+   The film scrolls with the mobile page and is fixed in background-only mode. */
+.film { overflow: hidden; background-color: #040609; }
+.film > canvas, .film > img { position: absolute; pointer-events: none; }
+.film > img {
+  max-width: none;
+  height: auto;
+  mask-image:
+    linear-gradient(90deg, transparent, black 3%, black var(--edge), transparent),
+    linear-gradient(0deg, transparent, black 5%, black 95%, transparent);
+  mask-composite: intersect;
+}
+.film > [hidden] { display: none; }

@@ -15,11 +15,11 @@ import { documentFrame, parseOffice } from "./office";
 
 const TABLE_CSS = `
   :root { color-scheme: dark; }
-  body { margin: 0; padding: 12px; background: #161B22; color: #E8E4D8;
-         font: 13px/1.5 "IBM Plex Mono", ui-monospace, monospace; }
+  body { margin: 0; background: #101721; color: #e4e7ec;
+         font: 14px/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
   table { border-collapse: collapse; width: max-content; min-width: 100%; }
-  td, th { border: 1px solid #2C333D; padding: 4px 10px; white-space: nowrap; }
-  tr:first-child td { background: #1D242D; font-weight: 600; position: sticky; top: 0; }
+  td, th { border: 1px solid #26303c; padding: 7px 12px; white-space: nowrap; }
+  tr:first-child td { background: #1c2734; font-weight: 600; position: sticky; top: 0; }
 `;
 
 interface Sheet { name: string; html: string }

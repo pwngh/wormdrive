@@ -13,9 +13,11 @@
 // as the file server for connected peers over WebRTC data channels. All
 // permission and destruction decisions are made (and enforced) here.
 
-import { copyText, el, flash, fmtSize, randomId, safeEqual, staggerDelay } from "./dom";
-import { warpBurst } from "./fx/blackhole";
-import { icon, kindIcon } from "./icons";
+import { confirmAction } from "./confirm";
+import { copyText, el, flash, fmtSize, randomId, safeEqual } from "./dom";
+import { warpBurst, isPaused } from "./fx/blackhole";
+import { icon } from "./icons";
+import { closeMenu, iconButton, sessionActions, showSheet } from "./shell";
 import { classify, toManifest } from "./manifest";
 import {
   CHUNK_SIZE,
@@ -112,21 +114,14 @@ export function mountSender(root: HTMLElement): void {
   // ----- skeleton ----------------------------------------------------------
   // role="alert" => implicit aria-live=assertive: errors/warnings are announced.
   const notice = el("p", { class: "notice", hidden: true, role: "alert" });
-  const nameInput = el("input", {
-    id: "share-name",
-    class: "field",
-    type: "text",
-    placeholder: "Share name",
-    value: "Shared files",
-    maxlength: "80",
-  });
-  const destructSelect = el("select", { id: "self-destruct", class: "field" }, []);
+  let shareName = "Shared files";
+  const destructSelect = el("select", { id: "self-destruct", "aria-label": "End share after" }, []);
   for (const [label, minutes] of [
     ["No timer", 0],
-    ["After 5 minutes", 5],
-    ["After 30 minutes", 30],
-    ["After 1 hour", 60],
-    ["After 6 hours", 360],
+    ["5 minutes", 5],
+    ["30 minutes", 30],
+    ["1 hour", 60],
+    ["6 hours", 360],
   ] as const) {
     destructSelect.append(el("option", { value: String(minutes) }, [label]));
   }
@@ -135,90 +130,142 @@ export function mountSender(root: HTMLElement): void {
   const dirInput = el("input", { type: "file", hidden: true });
   dirInput.setAttribute("webkitdirectory", "");
 
-  const dropZone = el(
-    "div",
-    { class: "dropzone portal", tabindex: "0", role: "button", "aria-label": "Add files to the share" },
-    [
-      el("div", { class: "portal-core" }, [
-        el("p", { class: "dropzone-title" }, ["Drop files into the drive"]),
-        el("p", { class: "dropzone-sub" }, ["or"]),
-        el("div", { class: "row gap center" }, [
-          el("button", { class: "btn ghost", onclick: () => fileInput.click() }, ["Choose files"]),
-          el("button", { class: "btn ghost", onclick: () => dirInput.click() }, ["Choose folder"]),
-        ]),
-      ]),
-    ],
-  );
-  // The whole aperture is a giant target: any click that isn't on one of the
-  // explicit buttons opens the file picker (the only sane tap target on touch).
-  dropZone.addEventListener("click", (event) => {
-    if ((event.target as HTMLElement).closest("button")) return;
-    fileInput.click();
-  });
+  const prompt = el("span", { class: "dropzone-title" }, ["Drop files here"]);
+  const dropZone = el("button", {
+    class: "dropzone aperture", "aria-label": "Add files to the share", onclick: () => fileInput.click(),
+  }, [el("span", {}, [icon("plus"), prompt])]);
+  const choose = el("button", { class: "primary", onclick: () => fileInput.click() }, [icon("plus"), "Choose files"]);
+  const choices = el("div", { class: "choices actions" }, [
+    choose,
+    el("button", { class: "quiet", onclick: () => dirInput.click() }, [icon("folder"), "Choose folder"]),
+  ]);
 
   const stagedTable = el("div", { class: "filetable" });
-  const totalLine = el("span", { class: "mono dim total" });
-  const openButton = el("button", { class: "btn primary", disabled: true }, ["Open share"]);
+  const totalLine = el("span", { class: "total" });
+  const openButton = el("button", { class: "primary open-share", disabled: true }, ["Start sharing", icon("arrow")]);
 
-  const stagePanel = el("section", { class: "panel", hidden: true }, [
-    el("div", { class: "panel-head" }, [
-      el("h2", { class: "panel-title" }, ["Staged files"]),
-      totalLine,
-    ]),
-    stagedTable,
-    el("div", { class: "controls" }, [
-      el("label", { class: "fgroup", for: "share-name" }, [
-        el("span", { class: "flabel" }, ["Share name"]),
-        nameInput,
-      ]),
-      el("label", { class: "fgroup", for: "self-destruct" }, [
-        el("span", { class: "flabel" }, ["Self-destruct"]),
-        destructSelect,
-      ]),
-      openButton,
-    ]),
+  let collection = 0;
+  let collecting = 0;
+  const pageSize = 100;
+  let page = 0;
+  const previousPage = el("button", { class: "btn small" }, ["Previous"]);
+  const nextPage = el("button", { class: "btn small" }, ["Next"]);
+  const range = el("span", { class: "mono dim", role: "status", tabindex: "-1" });
+  const pager = el("nav", { class: "staged-pages", "aria-label": "File pages" }, [previousPage, range, nextPage]);
+  function goToPage(index: number): void {
+    const control = index > page ? nextPage : previousPage;
+    page = index;
+    renderStaged();
+    stagedTable.scrollTop = 0;
+    (control.disabled ? range : control).focus();
+  }
+  // Holding Enter on Remove must not delete the next row when focus moves.
+  stagedTable.addEventListener("keydown", (event) => {
+    if (event.repeat && event.key === "Enter") event.preventDefault();
+  });
+  previousPage.onclick = () => goToPage(page - 1);
+  nextPage.onclick = () => goToPage(page + 1);
+  const clearButton = el("button", { class: "clear-files" }, ["Clear files"]);
+  clearButton.addEventListener("click", () => {
+    if (signal || live) return;
+    closeMenu();
+    collection++;
+    collecting = 0;
+    staged.clear();
+    revisions.clear();
+    shareName = "Shared files";
+    notice.hidden = true;
+    renderStaged();
+    choose.focus();
+  });
+  const stageName = el("h2");
+  const rename = iconButton("pen", "Rename share", () => {
+    const edit = el("input", {
+      id: "share-name", class: "nameinput", maxlength: "80", value: shareName, "aria-label": "Share name",
+    });
+    const form = el("form", {}, [edit, el("div", { class: "actions" }, [
+      el("button", { class: "primary", type: "submit" }, ["Save name"]),
+    ])]);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      if (live || signal) return;
+      shareName = edit.value.trim() || "Shared files";
+      stageName.textContent = shareName;
+      closeMenu();
+    };
+    showSheet("Share name", form);
+    edit.select();
+  }, "rename");
+  const addFiles = el("button", { class: "add", onclick: () => fileInput.click() }, [icon("plus"), "Add files"]);
+  const addFolder = el("button", { onclick: () => { closeMenu(); dirInput.click(); } }, ["Add folder"]);
+  const timer = el("label", { class: "timer quiet" }, [destructSelect, icon("chev-d")]);
+  const done = el("button", { class: "primary done-files", hidden: true }, ["Done"]);
+  const controls = el("div", { class: "actions" }, [openButton, timer, done]);
+  const stagePanel = el("section", { class: "stage", hidden: true }, [
+    el("div", { class: "title" }, [stageName, rename]),
+    el("div", { class: "summary" }, [totalLine, addFiles]),
+    stagedTable, pager, controls,
   ]);
 
-  const linksBox = el("div", { class: "tickets" });
+  const linksBox = el("div", { class: "share" });
   const peersBox = el("div", { class: "peers" });
-  const statusLine = el("p", { class: "mono dim status", "aria-live": "polite" });
-  const destroyButton = el("button", { class: "btn danger small" }, [icon("trash"), "Destroy share"]);
+  const statusLine = el("p", { class: "status-detail", "aria-live": "polite" });
   const wake = wakeControl(showNotice);
-  const livePanel = el("section", { class: "panel", hidden: true }, [
-    el("div", { class: "panel-head" }, [
-      el("h2", { class: "panel-title" }, [el("span", { class: "dot live" }), "Share is live"]),
-      destroyButton,
-    ]),
-    linksBox,
-    peersBox,
-    wake.button,
-    statusLine,
+  const destroyButton = confirmAction("End share", "The link will close for everyone. Saved files stay on their devices.", () => {
+    destroyShare("Share ended.");
+  });
+  const liveName = el("h2", { class: "live-name" });
+  const clock = el("span");
+  const filesButton = el("button", { class: "manage files-toggle", "aria-expanded": "false" });
+  filesButton.onclick = () => {
+    filesButton.setAttribute("aria-expanded", "true");
+    updateStage();
+    addFiles.focus();
+  };
+  done.onclick = () => {
+    filesButton.setAttribute("aria-expanded", "false");
+    updateStage();
+    filesButton.focus();
+  };
+  const connection = () => showSheet("Connection", el("div", {}, [peersBox, statusLine]));
+  const detailsButton = el("button", { onclick: connection }, ["Connection", icon("chev-r")]);
+  const meter = el("button", { class: "meter", "aria-label": "Connection details", onclick: connection });
+  const livePanel = el("section", { class: "live-panel", hidden: true }, [
+    el("div", { class: "status" }, [el("b"), "Live", clock]),
+    liveName, filesButton, linksBox,
   ]);
 
-  root.classList.add("wide");
-  // The idle landing sits directly on the black hole: its `.dropzone` is centered
-  // on the hole's dark shadow (fx/blackhole guarantees this). Wrapping it lets the
-  // idle screen center over the hole while the wide two-pane workbench still spreads
-  // once files are staged.
-  root.append(
-    el("div", { class: "landing panel" }, [
-      el("header", { class: "hero" }, [
-        el("h1", { class: "wordmark" }, ["wormdrive"]),
-        el("p", { class: "tagline" }, [
-          "Share a folder straight from your browser.",
-        ]),
-      ]),
-      notice,
-      el("div", { class: "workbench" }, [
-        el("div", { class: "wb-left" }, [dropZone, fileInput, dirInput]),
-        el("div", { class: "wb-right" }, [stagePanel, livePanel]),
-      ]),
-    ]),
-  );
+  const home = el("section", { class: "home" }, [
+    el("h1", { class: "wordmark" }, ["Your tab", el("br"), "is the ", el("em", {}, ["drive."])]),
+    el("p", { class: "intro" }, ["Share files until you close this tab."]),
+    choices,
+  ]);
+  root.append(home, fileInput, dirInput, stagePanel, livePanel, notice);
+  document.getElementById("center")!.append(dropZone, meter);
+
+  function updateStage(): void {
+    const idle = !live && staged.size === 0;
+    const showLive = live && filesButton.getAttribute("aria-expanded") !== "true";
+    const pageName = showLive ? "live" : idle ? "home" : "stage";
+    root.dataset.phase = live ? "live" : idle ? "idle" : "staged";
+    document.body.dataset.page = pageName;
+    home.hidden = dropZone.hidden = !idle;
+    meter.hidden = livePanel.hidden = !showLive;
+    stagePanel.hidden = idle || showLive;
+    clearButton.disabled = rename.disabled = destructSelect.disabled = !!signal;
+    openButton.hidden = timer.hidden = rename.hidden = live;
+    done.hidden = !live;
+    stageName.textContent = stageName.title = shareName;
+    if (live) sessionActions(addFolder, detailsButton, wake.button, destroyButton);
+    else if (!idle) sessionActions(addFolder, clearButton);
+    else sessionActions();
+  }
+  updateStage();
 
   // ----- staging -----------------------------------------------------------
   function addStaged(items: Staged[]): void {
     if (items.length === 0) return;
+    notice.hidden = true;
     let dropped = 0;
     const replaced = new Set<string>();
     const sizes = new Map(snapshot().map((entry) => [entry.path, entryBytes(entry)]));
@@ -261,44 +308,57 @@ export function mountSender(root: HTMLElement): void {
       showNotice(`${dropped} files skipped. Keep the list under ${MAX_MANIFEST_ENTRIES} files and 4 MiB of metadata.`);
     }
     const first = items[0];
-    if (first && nameInput.value === "Shared files") {
+    if (!signal && first && shareName === "Shared files") {
       const top = first.path.split("/")[0];
-      if (top && first.path.includes("/")) nameInput.value = top.slice(0, 80);
+      if (top && first.path.includes("/")) shareName = top.slice(0, 80);
     }
     renderStaged();
     if (live) broadcastManifest(replaced);
   }
 
   function removeStaged(path: string): void {
+    const oldPage = page;
+    const position = [...stagedTable.querySelectorAll(".rowdel")].indexOf(document.activeElement as HTMLElement);
     staged.delete(path);
     revisions.delete(path);
     renderStaged();
     if (live) broadcastManifest();
+    if (position >= 0) {
+      const buttons = stagedTable.querySelectorAll<HTMLButtonElement>(".rowdel");
+      (buttons[page < oldPage ? buttons.length - 1 : Math.min(position, buttons.length - 1)] ?? (live ? addFiles : choose)).focus();
+    }
   }
 
   function renderStaged(): void {
     stagedTable.replaceChildren();
-    stagePanel.hidden = staged.size === 0;
+    updateStage();
+    pager.hidden = staged.size <= pageSize;
     if (staged.size === 0) {
-      totalLine.textContent = "";
+      page = 0;
+      totalLine.textContent = "No files";
+      filesButton.replaceChildren("Add files", icon("chev-r"));
       openButton.disabled = true;
       return;
     }
     const manifest = toManifest(staged);
-    let total = 0;
-    let i = 0;
-    for (const entry of manifest) {
-      total += entry.size;
-      const delay = staggerDelay(i++);
+    const total = manifest.reduce((sum, entry) => sum + entry.size, 0);
+    // Retain just one page, including after moving past the last full page
+    // or removing the last file on a partial page.
+    page = Math.min(page, Math.floor((manifest.length - 1) / pageSize));
+    const start = page * pageSize;
+    const end = Math.min(start + pageSize, manifest.length);
+    previousPage.disabled = start === 0;
+    nextPage.disabled = end === manifest.length;
+    range.textContent = `${start + 1}–${end} of ${manifest.length}`;
+    for (const entry of manifest.slice(start, end)) {
       stagedTable.append(
-        el("div", { class: "filerow", style: `animation-delay: ${delay}` }, [
-          kindIcon(entry.kind),
-          el("span", { class: "mono path ellipsis", title: entry.path }, [entry.path]),
-          el("span", { class: "mono dim size" }, [fmtSize(entry.size)]),
+        el("div", { class: "file filerow" }, [
+          el("span", { class: "name path ellipsis", title: entry.path }, [entry.path]),
+          el("span", { class: "size" }, [fmtSize(entry.size)]),
           el(
             "button",
             {
-              class: "iconbtn rowdel",
+              class: "mini rowdel",
               title: `Remove ${entry.path}`,
               "aria-label": `Remove ${entry.path}`,
               onclick: () => removeStaged(entry.path),
@@ -309,7 +369,8 @@ export function mountSender(root: HTMLElement): void {
       );
     }
     totalLine.textContent = `${manifest.length} file${manifest.length === 1 ? "" : "s"} · ${fmtSize(total)}`;
-    openButton.disabled = live || signal !== null;
+    filesButton.replaceChildren(totalLine.textContent, icon("chev-r"));
+    openButton.disabled = live || signal !== null || collecting > 0;
   }
 
   fileInput.addEventListener("change", () => {
@@ -327,20 +388,39 @@ export function mountSender(root: HTMLElement): void {
   // The whole page is the drop target — the aperture lights up as the cue.
   window.addEventListener("dragover", (event) => {
     event.preventDefault();
+    if (!event.dataTransfer?.types.includes("Files")) return;
     if (!dropZone.classList.contains("over")) warpBurst();
+    root.classList.add("dragging");
+    prompt.textContent = "Release to add";
     dropZone.classList.add("over");
   });
   window.addEventListener("dragleave", (event) => {
-    if (!event.relatedTarget) dropZone.classList.remove("over"); // left the window
+    if (!event.relatedTarget) {
+      root.classList.remove("dragging");
+      dropZone.classList.remove("over");
+      prompt.textContent = "Drop files here";
+    }
   });
   window.addEventListener("drop", (event) => {
     event.preventDefault();
+    root.classList.remove("dragging");
     dropZone.classList.remove("over");
-    if (!event.dataTransfer) return;
-    void collectDrop(event.dataTransfer).then(addStaged);
-  });
-  dropZone.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") fileInput.click();
+    prompt.textContent = "Drop files here";
+    if (!event.dataTransfer || document.querySelector("dialog[open]") || document.body.classList.contains("clean")) return;
+    warpBurst();
+    const batch = collection;
+    collecting++;
+    openButton.disabled = true;
+    void collectDrop(event.dataTransfer).then((items) => {
+      if (collection === batch) addStaged(items);
+    }).catch(() => {
+      if (collection !== batch) return;
+      showNotice("Some files could not be opened. Choose them again.");
+    }).finally(() => {
+      if (collection !== batch) return;
+      collecting--;
+      openButton.disabled = !!signal || collecting > 0 || !staged.size;
+    });
   });
 
   // ----- share lifecycle ---------------------------------------------------
@@ -356,8 +436,10 @@ export function mountSender(root: HTMLElement): void {
   window.addEventListener("beforeunload", unloadGuard);
 
   async function openShare(): Promise<void> {
-    if (live || signal || !staged.size) return;
-    openButton.disabled = true;
+    if (live || signal || collecting || !staged.size) return;
+    openButton.disabled = clearButton.disabled = rename.disabled = destructSelect.disabled = true;
+    openButton.textContent = "Opening…";
+    notice.hidden = true;
     shareId = randomId(9);
     tokens = {
       view: randomId(16),
@@ -380,12 +462,16 @@ export function mountSender(root: HTMLElement): void {
         setStatus("Ready for new connections.");
         return;
       }
+      if (!staged.size) return teardown(false);
       live = true;
+      openButton.replaceChildren("Start sharing", icon("arrow"));
+      liveName.textContent = shareName.trim() || "Shared files";
+      updateStage();
       renderLinks();
       renderPeers();
       setStatus("Keep this tab open. Sleep or backgrounding can pause a transfer.");
-      livePanel.hidden = false;
-      dropZone.querySelector(".dropzone-title")!.textContent = "Drop more files to add them";
+      warpBurst();
+      filesButton.focus();
       armDestruct();
     });
     signal.on("error", (msg) => {
@@ -426,39 +512,57 @@ export function mountSender(root: HTMLElement): void {
     return `${location.origin}${location.pathname}#r=${shareId}&t=${token}`;
   }
 
+  let access: Level = "download";
+  const permissions = { view: "can preview", download: "can download", manage: "can manage" };
   function renderLinks(): void {
-    linksBox.replaceChildren();
-    for (const level of LEVELS) {
-      const url = linkFor(level);
-      // All three copy buttons read "Copy link" — give each a distinct
-      // accessible name so screen-reader users can tell them apart.
-      const copyButton = el(
-        "button",
-        { class: "btn small", "aria-label": `Copy ${LEVEL_LABEL[level]} link` },
-        ["Copy link"],
-      );
-      copyButton.addEventListener("click", () => {
-        warpBurst();
-        void copyText(url).then((ok) => flash(copyButton, ok ? "Copied" : "Copy failed"));
-      });
-      linksBox.append(
-        el("div", { class: `ticket ticket-${level}` }, [
-          el("div", { class: "ticket-head" }, [
-            el("span", { class: `chip chip-${level}` }, [LEVEL_LABEL[level]]),
-            el("span", { class: "dim" }, [LEVEL_BLURB[level]]),
-          ]),
-          el("div", { class: "ticket-link-row" }, [
-            el("code", { class: "mono link", title: url }, [url]),
-            copyButton,
-          ]),
+    const picker = el("button", { class: "choose-access", "aria-haspopup": "dialog" });
+    const copy = el("button", { class: "primary copy-link" }, [icon("copy"), "Copy link"]);
+    picker.append(permissions[access], icon("chev-d"));
+    copy.setAttribute("aria-label", "Copy " + LEVEL_LABEL[access] + " link");
+    picker.onclick = () => {
+      showSheet("Link access", el("div", { class: "options" }, LEVELS.map((level) =>
+        el("button", {
+          "data-level": level, "aria-pressed": String(access === level),
+          onclick: () => {
+            closeMenu();
+            access = level;
+            renderLinks();
+            linksBox.querySelector("button")?.focus();
+          },
+        }, [
+          el("span", {}, [LEVEL_LABEL[level], el("small", {}, [LEVEL_BLURB[level]])]),
+          access === level ? icon("check") : null,
         ]),
-      );
-    }
+      )), "permissions");
+    };
+    copy.onclick = async () => {
+      if (!live || !tokens) return;
+      const url = linkFor(access);
+      const id = shareId;
+      warpBurst();
+      const ok = await copyText(url);
+      if (!live || id !== shareId || !copy.isConnected) return;
+      if (ok) flash(copy);
+      else {
+        const input = el("input", { readonly: true, class: "nameinput", value: url, "aria-label": "Share link" });
+        showSheet("Copy the link", input);
+        input.select();
+      }
+    };
+    linksBox.replaceChildren(
+      el("div", { class: "permission" }, ["Anyone with the link ", picker]),
+      el("div", { class: "actions" }, [copy]),
+    );
   }
 
   function renderPeers(): void {
     peersBox.replaceChildren();
     const granted = [...peers.values()].filter((ctx) => ctx.dc);
+    const online = granted.filter((ctx) => ctx.level).length;
+    meter.replaceChildren(
+      el("strong", {}, [String(online)]),
+      el("span", { class: "meter-note" }, [online === 1 ? "peer connected" : "peers connected"]),
+    );
     if (granted.length === 0) {
       peersBox.append(el("p", { class: "dim" }, ["No one connected yet."]));
       return;
@@ -476,14 +580,15 @@ export function mountSender(root: HTMLElement): void {
     }
   }
 
-  let statusText = "Listening for peers.";
+  let statusText = "Keep this tab open.";
   function setStatus(text: string): void {
     statusText = text;
     renderStatus();
   }
 
   function renderStatus(): void {
-    statusLine.textContent = destructAt > 0 ? `${statusText} ${countdownText()}` : statusText;
+    statusLine.textContent = statusText;
+    clock.textContent = destructAt > 0 ? countdownText() : "";
   }
 
   function showNotice(text: string): void {
@@ -590,7 +695,7 @@ export function mountSender(root: HTMLElement): void {
       sendCtl(ctx, {
         t: "grant",
         level: granted,
-        name: nameInput.value.trim() || "Shared files",
+        name: shareName.trim() || "Shared files",
         manifest: snapshot(),
       });
       renderPeers();
@@ -750,12 +855,6 @@ export function mountSender(root: HTMLElement): void {
   }
 
   // ----- destruction -------------------------------------------------------
-  destroyButton.addEventListener("click", () => {
-    if (window.confirm("Destroy this share? Links die instantly and staged files are cleared.")) {
-      destroyShare("Share destroyed.");
-    }
-  });
-
   function armDestruct(): void {
     // Never stack timers: clear any previous arming before scheduling.
     if (destructTimer) window.clearTimeout(destructTimer);
@@ -764,6 +863,7 @@ export function mountSender(root: HTMLElement): void {
     if (minutes <= 0) return;
     destructAt = Date.now() + minutes * 60_000;
     destructTimer = window.setTimeout(() => destroyShare("Share self-destructed."), minutes * 60_000);
+    renderStatus();
     countdownTimer = window.setInterval(renderStatus, COUNTDOWN_TICK_MS);
   }
 
@@ -771,7 +871,7 @@ export function mountSender(root: HTMLElement): void {
     const left = Math.max(0, destructAt - Date.now());
     const mins = Math.floor(left / 60_000);
     const secs = Math.floor((left % 60_000) / 1000);
-    return `· self-destruct in ${mins}:${String(secs).padStart(2, "0")}`;
+    return `· ends in ${mins}:${String(secs).padStart(2, "0")}`;
   }
 
   function destroyShare(reason: string): void {
@@ -797,12 +897,22 @@ export function mountSender(root: HTMLElement): void {
     }
     peers.clear();
     teardown(true);
+    // Access is already closed. Motion must never gate revocation.
+    if (!isPaused()) {
+      root.classList.add("collapse");
+      setTimeout(() => root.classList.remove("collapse"), 700);
+    }
+    choose.focus();
     showNotice(reason);
   }
 
   function teardown(wipeFiles: boolean): void {
     window.clearTimeout(openingTimer);
     wake.reset();
+    closeMenu();
+    access = "download";
+    clock.textContent = "";
+    openButton.replaceChildren("Start sharing", icon("arrow"));
     signal?.send({ t: "close" });
     signal?.close();
     signal = null;
@@ -812,6 +922,10 @@ export function mountSender(root: HTMLElement): void {
     if (countdownTimer) window.clearInterval(countdownTimer);
     destructAt = 0;
     if (wipeFiles) {
+      collection++;
+      collecting = 0;
+      shareName = "Shared files";
+      destructSelect.value = "0";
       staged.clear();
       revisions.clear();
     }
@@ -819,8 +933,10 @@ export function mountSender(root: HTMLElement): void {
     livePanel.hidden = true;
     linksBox.replaceChildren();
     peersBox.replaceChildren();
-    openButton.disabled = staged.size === 0;
-    dropZone.querySelector(".dropzone-title")!.textContent = "Drop files into the drive";
+    openButton.disabled = collecting > 0 || staged.size === 0;
+    filesButton.setAttribute("aria-expanded", "false");
+    liveName.textContent = "";
+    updateStage();
   }
 }
 

@@ -107,6 +107,25 @@ const clickRow = (name) =>
 const hasDownloadButton = () =>
   [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Download"));
 
+// Drive the real permission picker. Capture clipboard writes in the test page
+// instead of granting clipboard access or leaving tokens in the visible UI.
+async function copyLink(page, level) {
+  await page.waitForSelector(".choose-access", { visible: true, timeout: 10000 });
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (url) => { window.copiedLink = url; } },
+    });
+    window.copiedLink = null;
+  });
+  await page.click(".choose-access");
+  await page.click(`button[data-level="${level}"]`);
+  await page.waitForSelector(".copy-link:enabled");
+  await page.click(".copy-link");
+  await page.waitForFunction(() => Boolean(window.copiedLink));
+  return page.evaluate(() => window.copiedLink);
+}
+
 try {
   // ---- sender: stage files, open the share, read the three links ----
   const sender = await browser.newPage();
@@ -114,17 +133,17 @@ try {
   const input = await sender.waitForSelector("input[type=file][multiple]", { timeout: 10000 });
   await input.uploadFile(join(fixtures, "hello.txt"), join(fixtures, "secret.bin"), join(fixtures, "data.csv"));
   await sender.waitForFunction(() => {
-    const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Open share");
+    const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Start sharing");
     return b && !b.disabled;
   }, { timeout: 10000 });
   await sender.evaluate(() => {
-    [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Open share").click();
+    [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Start sharing").click();
   });
-  await sender.waitForSelector(".ticket-download code.link", { timeout: 10000 });
-  const links = await sender.evaluate(() => {
-    const get = (lvl) => document.querySelector(`.ticket-${lvl} code.link`)?.textContent || null;
-    return { view: get("view"), download: get("download"), manage: get("manage") };
-  });
+  const links = {
+    view: await copyLink(sender, "view"),
+    download: await copyLink(sender, "download"),
+    manage: await copyLink(sender, "manage"),
+  };
   if (!links.view || !links.download || !links.manage) throw new Error("did not mint all three links");
   ok("sender staged files and minted three permission links");
 
@@ -134,6 +153,12 @@ try {
   await recv.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
   ok("receiver connected over WebRTC and received the manifest (download link)");
 
+  await recv.evaluate(() => document.querySelectorAll(".save-file")[1].focus());
+  await recv.keyboard.press("ArrowDown");
+  if (!await recv.evaluate(() => document.activeElement === document.querySelectorAll(".filerow")[2])) {
+    throw new Error("ArrowDown ignored the focused file's download control");
+  }
+  ok("keyboard navigation follows the focused file");
   await recv.evaluate(clickRow, "hello.txt");
   await recv.waitForFunction((needle) => document.body.innerText.includes(needle), { timeout: 20000 }, TEXT);
   ok("receiver previewed hello.txt — file bytes transferred over the data channel");
@@ -208,6 +233,7 @@ try {
   // file so the button collapses to a single direct download.
   await dl.evaluate(() => {
     window.__saved = { chunks: [], closed: false };
+    document.querySelector(".summary:not([hidden]) button")?.click();
     const input = document.querySelector(".searchwrap input") || document.querySelector(".toolbar input");
     input.value = "data.csv";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -228,6 +254,7 @@ try {
   // the filter, hide showSaveFilePicker so runDownload takes the bundleInMemory +
   // saveBlob path, and capture the Blob the synthetic <a download> would save.
   await dl.evaluate(() => {
+    document.querySelector(".summary:not([hidden]) button")?.click();
     const input = document.querySelector(".searchwrap input") || document.querySelector(".toolbar input");
     input.value = "";
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -269,14 +296,13 @@ try {
   const bigInput = await bigSender.waitForSelector("input[type=file][multiple]", { timeout: 10000 });
   await bigInput.uploadFile(join(fixtures, "big.bin"));
   await bigSender.waitForFunction(() => {
-    const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Open share");
+    const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Start sharing");
     return b && !b.disabled;
   }, { timeout: 10000 });
   await bigSender.evaluate(() => {
-    [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Open share").click();
+    [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === "Start sharing").click();
   });
-  await bigSender.waitForSelector(".ticket-download code.link", { timeout: 10000 });
-  const bigLink = await bigSender.evaluate(() => document.querySelector(".ticket-download code.link").textContent);
+  const bigLink = await copyLink(bigSender, "download");
 
   const bigRecv = await browser.newPage();
   await bigRecv.goto(bigLink, { waitUntil: "domcontentloaded" });
@@ -338,6 +364,7 @@ try {
             abort: () => Promise.resolve(),
           }),
       });
+    document.querySelector(".summary:not([hidden]) button")?.click();
     const input = document.querySelector(".searchwrap input") || document.querySelector(".toolbar input");
     input.value = "data.csv"; // collapse to a single direct stream
     input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -381,7 +408,7 @@ try {
     for (const [name, text] of files) data.items.add(new File([text], name));
     input.files = data.files;
     input.dispatchEvent(new Event("change"));
-    return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Open share")?.disabled;
+    return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Start sharing")?.disabled;
   }, files);
   if (!await update([["notes.txt", "added"], ["secret.bin", "replaced"]])) throw new Error("live share reopened");
   await viewer.waitForFunction(hasRow, { timeout: 10000 }, "notes.txt");
@@ -409,13 +436,32 @@ try {
   const witness = await browser.newPage();
   await witness.goto(links.download, { waitUntil: "domcontentloaded" });
   await witness.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+  // Adding a folder must not rename an already published share for future visitors.
+  await sender.evaluate(() => {
+    const input = document.querySelector("input[webkitdirectory]");
+    const data = new DataTransfer();
+    const file = new File(["new"], "fresh.txt");
+    Object.defineProperty(file, "webkitRelativePath", { value: "Extra/fresh.txt" });
+    data.items.add(file);
+    input.files = data.files;
+    input.dispatchEvent(new Event("change"));
+  });
+  await witness.waitForFunction(hasRow, { timeout: 10000 }, "Extra");
   const manager = await browser.newPage();
-  manager.on("dialog", (d) => d.accept()); // accept the "destroy for everyone?" confirm
   await manager.goto(links.manage, { waitUntil: "domcontentloaded" });
   await manager.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+  for (const visitor of [witness, manager]) {
+    if (await visitor.$eval(".share-title", (h) => h.textContent) !== "Shared files") {
+      throw new Error("a live folder addition changed the published share name");
+    }
+  }
+  ok("adding a folder preserves the share name for existing and new visitors");
+  await manager.click(".menu-toggle");
   await manager.evaluate(() => {
     [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Destroy share"))?.click();
   });
+  await manager.waitForSelector(".confirm-action button:not([hidden]):last-child");
+  await manager.click(".confirm-action button:last-child");
   await witness.bringToFront();
   await witness.waitForFunction(() => document.body.innerText.includes("destroyed"), { timeout: 20000, polling: 100 });
   ok("manage link destroyed the share — connected peers were notified");

@@ -147,11 +147,11 @@ const FLASH_MS = 1100;
  * works for buttons whose resting label varies.
  */
 export function flash(button: HTMLButtonElement, label = "Copied"): void {
-  const original = button.textContent ?? "";
+  const original = [...button.childNodes];
   button.textContent = label;
   button.disabled = true;
   window.setTimeout(() => {
-    button.textContent = original;
+    button.replaceChildren(...original);
     button.disabled = false;
   }, FLASH_MS);
 }

@@ -20,9 +20,10 @@
 // requests always jump ahead of speculative ones; the wire still carries one
 // transfer at a time.
 
-import { el, fmtSize, staggerDelay } from "./dom";
-import { warpBurst } from "./fx/starfield";
-import { icon, kindIcon } from "./icons";
+import { confirmAction } from "./confirm";
+import { el, fmtSize } from "./dom";
+import { warpBurst } from "./fx/blackhole";
+import { icon } from "./icons";
 import { basename, crumbs, listDir, type Row } from "./manifest";
 import {
   ACK_INTERVAL,
@@ -44,6 +45,7 @@ import {
   type SenderToReceiver,
 } from "./protocol";
 import { answerPeer } from "./rtc";
+import { closeMenu, sessionActions } from "./shell";
 import { Signal } from "./signaling";
 import { renderPreview } from "./viewers";
 import { previewFits } from "./viewers/budget";
@@ -159,7 +161,6 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   const pending = new Map<string, Promise<FetchResult>>();
   const blobCache = new Map<string, FetchResult>();
   let cacheBytes = 0;
-  const cacheDots = new Map<string, HTMLElement>();
   let prefetchToken = 0;
 
   // viewer state
@@ -167,70 +168,51 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   let downloading = false;
 
   // ----- skeleton ----------------------------------------------------------
-  const ring = el("span", { class: "ring connecting", title: "connection state" });
-  const title = el("h1", { class: "share-title" }, ["Connecting…"]);
-  const chipSlot = el("span");
-  const destroySlot = el("span");
-  const header = el("header", { class: "share-head" }, [
-    el("div", { class: "minw" }, [
-      el("p", { class: "brandline mono" }, ["wormdrive"]),
-      el("div", { class: "row gap" }, [ring, title, chipSlot]),
-    ]),
-    destroySlot,
-  ]);
+  document.body.dataset.page = "lost";
+  const title = el("h2", { class: "share-title" }, ["Connecting…"]);
+  const heading = el("div", {}, [title]);
+  const message = el("p", { class: "intro receiver-notice", role: "status" }, ["Waiting for the sender’s tab."]);
+  const retry = el("button", { hidden: true }, ["Try again"]);
+  retry.addEventListener("click", () => location.reload());
+  const back = el("button", { class: "primary" }, ["Cancel"]);
+  back.addEventListener("click", () => location.assign(location.pathname));
+  const recovery = el("div", { class: "actions" }, [retry, back]);
 
   const searchInput = el("input", {
-    class: "field search mono",
+    class: "search",
     type: "search",
-    placeholder: "Filter this share — press /",
+    placeholder: "Find a file",
     "aria-label": "Filter files",
-  }) as HTMLInputElement;
-  const sortNameBtn = el("button", { class: "sortbtn mono", "aria-label": "Sort by name" }, ["name"]);
-  const sortSizeBtn = el("button", { class: "sortbtn mono", "aria-label": "Sort by size" }, ["size"]);
-  const countLabel = el("span", { class: "mono dim count" });
+  });
+  const openSearch = el("button", { class: "mini", "aria-label": "Find a file", title: "Find a file (/)" }, [icon("search")]);
+  const closeSearch = el("button", { class: "mini", "aria-label": "Close search" }, [icon("x")]);
+  const sortNameBtn = el("button", { class: "sortbtn" });
+  const sortSizeBtn = el("button", { class: "sortbtn" });
+  const countLabel = el("span", { class: "count" });
+  const summary = el("div", { class: "summary" }, [countLabel, openSearch]);
+  const search = el("div", { class: "find searchwrap", hidden: true }, [icon("search"), searchInput, closeSearch]);
+  const crumbBar = el("nav", { class: "crumbs", "aria-label": "Breadcrumb" });
+  const table = el("div", { class: "filetable" });
   // Bulk download (download/manage links only): the whole current folder as a zip,
   // or a lone file directly. Revealed and labelled in renderBrowser once a grant lands.
-  const downloadAllBtn = el("button", { class: "btn small", hidden: true });
-  const toolbar = el("div", { class: "toolbar", hidden: true }, [
-    el("div", { class: "searchwrap" }, [icon("search"), searchInput]),
-    el("div", { class: "row gap center" }, [sortNameBtn, sortSizeBtn, countLabel, downloadAllBtn]),
+  const downloadAllBtn = el("button", { class: "primary download-all", hidden: true });
+  const toolbar = el("section", { class: "toolbar", hidden: true }, [
+    summary, search, crumbBar, table, el("div", { class: "actions" }, [downloadAllBtn]),
   ]);
 
-  const crumbBar = el("nav", { class: "crumbs mono", "aria-label": "Breadcrumb" });
-  const table = el("div", { class: "filetable" });
-  // role="status" => polite live region: connection progress and end-of-share
-  // messages are announced to screen readers as the text changes.
-  const message = el("p", { class: "dim centered", role: "status" }, ["Knocking on the sender's tab…"]);
-  const hint = (keys: string[], what: string) =>
-    el("span", { class: "hint" }, [...keys.map((k) => el("kbd", {}, [k])), ` ${what}`]);
-  const hints = el("div", { class: "hints", hidden: true }, [
-    hint(["↑", "↓"], "navigate"),
-    hint(["↵"], "open"),
-    hint(["/"], "filter"),
-    hint(["⌫"], "up a folder"),
-    hint(["←", "→"], "between previews"),
-  ]);
-  const browser = el("section", { class: "panel" }, [toolbar, crumbBar, table, message, hints]);
-
-  const overlay = el("div", {
-    class: "overlay",
+  const overlay = el("dialog", {
+    class: "preview overlay",
     hidden: true,
-    tabindex: "-1",
-    role: "dialog",
-    "aria-modal": "true",
     "aria-labelledby": "ov-name",
   });
 
-  root.append(header, browser, overlay);
+  root.append(heading, message, recovery, toolbar, overlay);
 
   // ----- connection --------------------------------------------------------
   const signal = new Signal();
   const peer = answerPeer(signal, "host");
 
   const connectionHelp = "Ask the sender to keep their tab open and awake. If both tabs are open, try a different network.";
-  const retry = el("button", { class: "btn small", hidden: true }, ["Try again"]);
-  retry.addEventListener("click", () => location.reload());
-  browser.append(retry);
   signal.onDisconnect = () => {
     if (!level && !ended) fail("Connection interrupted. Check your network and try again.");
   };
@@ -240,7 +222,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   const deadline = window.setTimeout(() => fail(`Connection timed out. ${connectionHelp}`), HANDSHAKE_MS);
   const stallTimer = window.setTimeout(() => {
     if (!level && !ended) {
-      fail(`Still trying to connect. ${connectionHelp}`, false);
+      fail(`Still trying to connect. ${connectionHelp}`, "waiting");
     }
   }, STALL_TIMEOUT_MS);
 
@@ -252,7 +234,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     );
   });
   signal.on("gone", () => {
-    if (!level) fail("The sender closed this share before you connected.");
+    if (!level) fail("The sender closed this share before you connected.", "closed");
   });
   signal.on("signal", (msg) => peer.handleSignal(msg.data));
 
@@ -273,18 +255,25 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     })
     .catch(() => fail(connectionHelp));
 
-  function fail(text: string, terminal = true): void {
+  function fail(text: string, state: "lost" | "closed" | "waiting" = "lost"): void {
     if (ended) return;
-    retry.hidden = false;
-    if (terminal) {
+    const closed = state === "closed";
+    retry.hidden = closed;
+    retry.classList.toggle("primary", !closed);
+    back.className = closed ? "primary" : "quiet";
+    back.replaceChildren(...(closed ? [icon("plus"), "New share"] : ["Back home"]));
+    recovery.hidden = false;
+    if (state !== "waiting") {
       window.clearTimeout(stallTimer);
       window.clearTimeout(deadline);
       ended = true;
       window.clearTimeout(pageTimer);
-      ring.className = "ring ended";
-      title.textContent = level ? "Share ended" : "Could not connect";
-      destroySlot.replaceChildren();
-      chipSlot.replaceChildren();
+      document.body.dataset.page = state;
+      heading.className = "";
+      title.textContent = closed ? "Share ended." : level ? "Connection lost." : "Could not connect.";
+      title.removeAttribute("title");
+      closeMenu();
+      sessionActions();
       dc = null;
       peer.close();
       signal.close();
@@ -293,7 +282,6 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       cacheBytes = 0;
       closeViewer();
       toolbar.hidden = true;
-      hints.hidden = true;
       table.replaceChildren();
       crumbBar.replaceChildren();
     }
@@ -388,29 +376,24 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         retry.hidden = true;
         level = msg.level;
         manifest = clean;
-        ring.className = "ring live";
-        title.textContent = msg.name.slice(0, 200);
-        chipSlot.replaceChildren(
-          el("span", { class: `chip chip-${msg.level}`, title: LEVEL_BLURB[msg.level] }, [
-            LEVEL_LABEL[msg.level],
-          ]),
-        );
+        document.body.dataset.page = "drive";
+        heading.className = "title";
+        title.textContent = title.title = msg.name.slice(0, 200) || "Shared files";
+        recovery.hidden = true;
+        const options: HTMLElement[] = [sortNameBtn, sortSizeBtn];
         if (levelAllows(msg.level, "destroy")) {
-          const destroyButton = el("button", { class: "btn danger small" }, ["Destroy share"]);
-          destroyButton.addEventListener("click", () => {
-            if (window.confirm("Destroy this share for everyone? This cannot be undone.")) {
-              // Optimistic: reflect the destruction immediately; the sender's
-              // `destroyed` (or the channel closing) finalizes it.
-              destroyButton.disabled = true;
-              destroyButton.textContent = "Destroying…";
-              ring.className = "ring ended";
-              dc?.send(JSON.stringify({ t: "destroy" }));
-            }
+          const destroyButton = confirmAction("Destroy share", "End access for everyone?", () => {
+            if (ended || dc?.readyState !== "open") return;
+            dc.send(JSON.stringify({ t: "destroy" }));
+            destroyButton.replaceChildren("Ending share…");
           });
-          destroySlot.replaceChildren(destroyButton);
+          options.push(destroyButton);
         }
+        sessionActions(...options,
+          el("small", { class: "chip" }, [LEVEL_LABEL[msg.level] + " · " + LEVEL_BLURB[msg.level]]),
+          el("small", { class: "hints" }, ["Use ↑ and ↓ to select, Enter to open, / to search and Backspace to go up a folder. Use ← and → between previews."]),
+        );
         toolbar.hidden = false;
-        hints.hidden = false;
         renderBrowser();
         break;
       }
@@ -501,8 +484,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         }
         break;
       case "destroyed":
-        fail("This share was destroyed. Ask the sender for a new link.");
-        retry.hidden = true;
+        fail("This share was destroyed. Your saved files are still on this device.", "closed");
         break;
     }
   }
@@ -722,7 +704,6 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       if (cacheBytes <= CACHE_MAX_BYTES) break;
       dropCached(key);
     }
-    refreshCacheDots();
   }
 
   function dropCached(path: string): void {
@@ -730,13 +711,6 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (!old) return;
     blobCache.delete(path);
     cacheBytes -= old.blob.size;
-    // No refreshCacheDots() here: cacheResult refreshes once after its eviction
-    // loop, and the manifest handler refreshes via renderBrowser — a per-drop
-    // refresh was a redundant pass over cacheDots.
-  }
-
-  function refreshCacheDots(): void {
-    for (const [path, dot] of cacheDots) dot.hidden = !blobCache.has(path);
   }
 
   /** Idle scan: warm the cache with small previewable files in view. */
@@ -790,7 +764,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     message.hidden = true;
 
     crumbBar.replaceChildren();
-    crumbBar.hidden = filterText !== "";
+    crumbBar.hidden = !cwd || filterText !== "";
     const trail = crumbs(cwd);
     trail.forEach((crumb, index) => {
       if (index > 0) crumbBar.append(el("span", { class: "sep", "aria-hidden": "true" }, ["›"]));
@@ -807,11 +781,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       }
     });
 
-    sortNameBtn.textContent = sortKey === "name" ? (sortAsc ? "name ↑" : "name ↓") : "name";
-    sortSizeBtn.textContent = sortKey === "size" ? (sortAsc ? "size ↑" : "size ↓") : "size";
-    sortNameBtn.classList.toggle("active", sortKey === "name");
-    sortSizeBtn.classList.toggle("active", sortKey === "size");
+    const direction = sortAsc ? " ↑" : " ↓";
+    sortNameBtn.textContent = "Sort by name" + (sortKey === "name" ? direction : "");
+    sortSizeBtn.textContent = "Sort by size" + (sortKey === "size" ? direction : "");
 
+    const focusIndex = rowNodes.findIndex((node) => node === document.activeElement);
+    const focusRow = currentRows[focusIndex];
     currentRows = sortRows(visibleRows());
 
     if (filterText) {
@@ -820,33 +795,37 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       const dirs = currentRows.filter((r) => r.type === "dir").length;
       const files = currentRows.length - dirs;
       const bytes = currentRows.reduce((n, r) => n + (r.type === "dir" ? r.size : r.entry.size), 0);
-      countLabel.textContent = `${dirs} dir · ${files} file${files === 1 ? "" : "s"} · ${fmtSize(bytes)}`;
+      const parts = [];
+      if (dirs) parts.push(`${dirs} folder${dirs === 1 ? "" : "s"}`);
+      if (files || !dirs) parts.push(`${files} file${files === 1 ? "" : "s"}`);
+      countLabel.replaceChildren(parts.join(", "), el("span", { class: "dot" }, [" · "]), fmtSize(bytes));
     }
     updateDownloadAll();
 
     table.replaceChildren();
-    cacheDots.clear();
     rowNodes = [];
 
     if (currentRows.length === 0) {
       message.hidden = false;
-      message.textContent = filterText
-        ? `Nothing matches “${filterText}”. Clear the filter to browse.`
-        : "Nothing here — the sender hasn't added files, or they were destroyed.";
+      message.textContent = filterText ? "No matching files." : "There are no files in this folder.";
       selected = -1;
+      if (focusRow && !overlayOpen) openSearch.focus();
       return;
     }
 
-    let i = 0;
     for (const row of currentRows) {
-      const node = renderRow(row);
-      node.style.animationDelay = staggerDelay(i++);
-      table.append(node);
-      rowNodes.push(node);
+      const { line, open } = renderRow(row);
+      table.append(line);
+      rowNodes.push(open);
     }
 
     // Keep the selection on the same item across re-renders when possible.
     selected = selectedKey ? currentRows.findIndex((r) => rowKey(r) === selectedKey) : -1;
+    if (focusRow && !overlayOpen) {
+      const index = currentRows.findIndex((row) => rowKey(row) === rowKey(focusRow));
+      selected = index >= 0 ? index : Math.min(focusIndex, currentRows.length - 1);
+      rowNodes[selected]?.focus();
+    }
     applySelection(false);
     schedulePrefetch();
   }
@@ -877,12 +856,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     // progress). Don't overwrite it with the idle/new-scope label; runDownload's
     // finally repaints this once downloading clears.
     if (downloading) return;
-    const total = files.reduce((sum, e) => sum + e.size, 0);
+    const label = files.length === 1
+      ? "Download " + basename(files[0]!.path)
+      : filtered ? "Download matches" : "Download all";
     downloadAllBtn.replaceChildren(
       icon("download"),
-      files.length === 1
-        ? `Download ${basename(files[0]!.path)}`
-        : `Download ${filtered ? "matches" : "all"} (${files.length}) · ${fmtSize(total)}`,
+      el("span", { class: "ellipsis" }, [label]),
     );
   }
 
@@ -942,7 +921,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     const picker = savePicker();
     try {
       if (!picker && !fitsInMemory(files)) {
-        if (!single && files.length > 1) searchInput.focus();
+        if (!single && files.length > 1) showSearch();
         throw new Error(files.length > 1
           ? "This browser saves in memory. Filter by name or open a smaller folder to select up to 64 MiB."
           : "This browser saves in memory. Use a browser with direct disk saving for files over 64 MiB.");
@@ -1059,7 +1038,10 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     rowNodes.forEach((node, i) => node.classList.toggle("selected", i === selected));
     const row = selected >= 0 ? currentRows[selected] : undefined;
     selectedKey = row ? rowKey(row) : null;
-    if (scroll) rowNodes[selected]?.scrollIntoView({ block: "nearest" });
+    if (scroll) {
+      rowNodes[selected]?.focus({ preventScroll: true });
+      rowNodes[selected]?.scrollIntoView({ block: "nearest" });
+    }
   }
 
   function activate(row: Row): void {
@@ -1088,78 +1070,72 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       .map((r) => r.entry);
   }
 
-  function renderRow(row: Row): HTMLElement {
+  // The preview and download buttons are siblings so Enter and Space can only
+  // invoke one action. Only the sender's grant can enable a direct download.
+  function renderRow(row: Row): { line: HTMLElement; open: HTMLButtonElement } {
+    const locked = row.type === "file" && level === "view" && !PREVIEWABLE.has(row.entry.kind);
+    const open = el("button", {
+      class: "filerow clickable" + (locked ? " locked" : ""),
+      "aria-disabled": locked ? "true" : undefined,
+      title: locked ? "This file type has no preview." : row.name,
+    }, [
+      row.type === "dir" ? icon("folder") : null,
+      el("span", { class: "name path", dir: "auto" }, [row.name]),
+      el("span", { class: "size" }, [fmtSize(row.type === "file" ? row.entry.size : row.size)]),
+    ]);
+    const line = el("div", { class: "file" }, [open]);
+    open.addEventListener("click", () => {
+      selected = currentRows.indexOf(row);
+      applySelection(false);
+      activate(row);
+    });
     if (row.type === "dir") {
-      const node = el("div", { class: "filerow clickable", tabindex: "0", role: "button" }, [
-        kindIcon("dir"),
-        el("span", { class: "mono path ellipsis" }, [`${row.name}/`]),
-        el("span", { class: "mono meta" }, [
-          `${row.files} file${row.files === 1 ? "" : "s"} · ${fmtSize(row.size)}`,
-        ]),
-      ]);
-      wireRow(node, row);
-      return node;
+      open.title = row.name + " · " + row.files + (row.files === 1 ? " file" : " files");
+      open.append(icon("chev-r"));
+      return { line, open };
     }
 
     const { entry } = row;
-    const previewable = PREVIEWABLE.has(entry.kind);
-    const lockedOut = level === "view" && !previewable;
-    const dot = el("span", {
-      class: "cachedot",
-      hidden: !blobCache.has(entry.path),
-      title: "Ready — opens instantly",
-      // Decorative speed hint; the file opens the same either way. Hiding it
-      // keeps the row's accessible name to the filename, not a changing dot.
-      "aria-hidden": "true",
-    });
-    cacheDots.set(entry.path, dot);
-    const node = el(
-      "div",
-      {
-        class: `filerow clickable${lockedOut ? " locked" : ""}`,
-        tabindex: "0",
-        role: "button",
-        "aria-disabled": lockedOut ? "true" : undefined,
-        title: lockedOut ? "This preview-only link can't open this file type" : undefined,
-      },
-      [
-        kindIcon(entry.kind),
-        el("span", { class: "mono path ellipsis" }, [row.name]),
-        dot,
-        el("span", { class: "mono dim size" }, [fmtSize(entry.size)]),
-      ],
-    );
-    wireRow(node, row);
-    if (!lockedOut) {
+    if (level && levelAllows(level, "download")) {
+      const label = "Download " + row.name;
+      const save = el("button", {
+        class: "mini save-file", title: label, "aria-label": label,
+      }, [icon("download")]);
+      save.addEventListener("click", () => void runDownload(entry));
+      line.append(save);
+    }
+    if (!locked) {
       let hover = 0;
-      node.addEventListener("mouseenter", () => {
+      open.addEventListener("mouseenter", () => {
         hover = window.setTimeout(() => {
           if (ended || downloading || !PREVIEWABLE.has(entry.kind) || entry.size > CACHE_ITEM_MAX) return;
           requestFile(entry.path, "preview", "idle").catch(() => {});
         }, HOVER_PREFETCH_MS);
       });
-      node.addEventListener("mouseleave", () => window.clearTimeout(hover));
+      open.addEventListener("mouseleave", () => window.clearTimeout(hover));
     }
-    return node;
-  }
-
-  function wireRow(node: HTMLElement, row: Row): void {
-    const act = () => {
-      selected = currentRows.indexOf(row);
-      applySelection(false);
-      activate(row);
-    };
-    node.addEventListener("click", act);
-    node.addEventListener("keydown", (e) => {
-      // role="button" must fire on Enter and Space; Space would scroll otherwise.
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        act();
-      }
-    });
+    return { line, open };
   }
 
   // ----- keyboard ----------------------------------------------------------
+  function showSearch(): void {
+    summary.hidden = true;
+    search.hidden = false;
+    searchInput.focus();
+    searchInput.select();
+  }
+
+  function hideSearch(): void {
+    searchInput.value = filterText = "";
+    search.hidden = true;
+    summary.hidden = false;
+    selectedKey = null;
+    renderBrowser();
+    openSearch.focus();
+  }
+
+  openSearch.addEventListener("click", showSearch);
+  closeSearch.addEventListener("click", hideSearch);
   searchInput.addEventListener("input", () => {
     filterText = searchInput.value.trim();
     selectedKey = null;
@@ -1167,11 +1143,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   });
   searchInput.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      e.preventDefault();
       e.stopPropagation();
-      searchInput.value = "";
-      filterText = "";
-      searchInput.blur();
-      renderBrowser();
+      hideSearch();
     } else if (e.key === "Enter" && currentRows[0]) {
       selected = 0;
       applySelection();
@@ -1184,31 +1158,37 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     }
   });
   sortNameBtn.addEventListener("click", () => {
+    closeMenu();
     sortAsc = sortKey === "name" ? !sortAsc : true;
     sortKey = "name";
     renderBrowser();
   });
   sortSizeBtn.addEventListener("click", () => {
+    closeMenu();
     sortAsc = sortKey === "size" ? !sortAsc : true;
     sortKey = "size";
     renderBrowser();
   });
 
   document.addEventListener("keydown", (e) => {
-    if (ended || !level || overlayOpen) return;
+    if (ended || !level || overlayOpen || document.querySelector("dialog[open]") ||
+        document.body.classList.contains("clean") || e.altKey || e.ctrlKey || e.metaKey) return;
     const target = e.target as HTMLElement | null;
     if (target === searchInput) return;
     if (target && (target.tagName === "INPUT" || target.tagName === "SELECT")) return;
 
     if (e.key === "/") {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      showSearch();
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (currentRows.length === 0) return;
       e.preventDefault();
       const step = e.key === "ArrowDown" ? 1 : -1;
-      selected = Math.min(currentRows.length - 1, Math.max(0, selected + step));
+      // Tab can move to a file or its sibling download control without selecting it.
+      const line = target?.closest(".file");
+      const focused = rowNodes.findIndex((button) => button.parentElement === line);
+      const start = focused < 0 ? selected : focused;
+      selected = Math.min(currentRows.length - 1, Math.max(0, start + step));
       applySelection();
     } else if (e.key === "Home" && currentRows.length > 0) {
       e.preventDefault();
@@ -1218,7 +1198,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       e.preventDefault();
       selected = currentRows.length - 1;
       applySelection();
-    } else if (e.key === "Enter" && selected >= 0) {
+    } else if (e.key === "Enter" && selected >= 0 && !target?.closest("button, a")) {
       const row = currentRows[selected];
       if (row) activate(row);
     } else if (e.key === "Backspace" && !filterText && cwd !== "") {
@@ -1250,52 +1230,42 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     let preview: AbortController | undefined;
     const restoreFocus = rowNodes[selected] ?? null;
 
-    const kindChip = el("span", { class: "kind" });
-    const nameLabel = el("span", { id: "ov-name", class: "mono path ellipsis ovname" });
-    const sizeLabel = el("span", { class: "mono dim ovpos" });
-    const posLabel = el("span", { class: "mono dim ovpos" });
-    const prevButton = el("button", { class: "iconbtn ovnav", title: "Previous (←)", "aria-label": "Previous file" }, [icon("chev-l")]);
-    const nextButton = el("button", { class: "iconbtn ovnav", title: "Next (→)", "aria-label": "Next file" }, [icon("chev-r")]);
-    const closeButton = el("button", { class: "iconbtn ovnav ovclose", title: "Close (Esc)", "aria-label": "Close preview" }, [icon("x")]);
+    const nameLabel = el("h3", { id: "ov-name", class: "path ovname", tabindex: "-1", dir: "auto" });
+    const sizeLabel = el("span", { class: "ovsize" });
+    const posLabel = el("span", { class: "ovpos" });
+    const prevButton = el("button", { class: "mini ovnav", title: "Previous (←)", "aria-label": "Previous file" }, [icon("chev-l")]);
+    const nextButton = el("button", { class: "mini ovnav", title: "Next (→)", "aria-label": "Next file" }, [icon("chev-r")]);
+    const closeButton = el("button", { class: "mini ovclose", title: "Close (Esc)", "aria-label": "Close preview" }, [icon("x")]);
     const downloadButton = levelAllows(level, "download")
-      ? el("button", { class: "btn small" }, [icon("download"), "Download"])
+      ? el("button", { class: "primary" }, [icon("download"), "Download"])
       : null;
-
+    const navigation = el("div", { class: "overlay-nav" }, [prevButton, posLabel, nextButton]);
     const body = el("div", { class: "overlay-body" });
     const bar = el("div", { class: "bar" });
     const progress = el("div", { class: "progress", hidden: true }, [bar]);
-    const note = el("p", { class: "dim centered" });
+    const note = el("p", { class: "viewer-note", role: "status" });
 
-    overlay.replaceChildren();
-    overlay.append(
-      el("div", { class: "overlay-head" }, [
-        el("div", { class: "row gap center minw" }, [kindChip, nameLabel, sizeLabel]),
-        el(
-          "div",
-          { class: "row gap center" },
-          [posLabel, prevButton, nextButton, downloadButton, closeButton].filter(Boolean) as Node[],
-        ),
-      ]),
-      progress,
-      note,
-      body,
+    overlay.replaceChildren(
+      el("div", { class: "dialog-head overlay-head" }, [nameLabel, closeButton]),
+      progress, note, body,
+      el("div", { class: "actions" }, [downloadButton, sizeLabel, navigation]),
     );
     overlay.hidden = false;
     overlayOpen = true;
-    document.body.classList.add("noscroll");
-    // Make the modal real: the background can't be tabbed into or read by AT
-    // while the viewer is open (inert also handles the focus trap).
-    header.inert = true;
-    browser.inert = true;
-    overlay.focus();
+    // A top-layer modal makes the entire shell inert, including the header.
+    overlay.showModal();
+    nameLabel.focus({ preventScroll: true });
+    overlay.oncancel = (event) => {
+      event.preventDefault();
+      closeViewer();
+    };
 
     closeViewer = () => {
+      overlay.close();
       overlay.hidden = true;
       overlay.onclick = null;
+      overlay.oncancel = null;
       overlayOpen = false;
-      document.body.classList.remove("noscroll");
-      header.inert = false;
-      browser.inert = false;
       // Invalidate any in-flight preview load so its .then() can't render into
       // the now-detached body or create object URLs after the release below.
       token++;
@@ -1304,16 +1274,19 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       document.removeEventListener("keydown", onKeys);
       closeViewer = () => {};
       syncViewer = () => {};
-      (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? searchInput).focus();
+      (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? openSearch).focus();
     };
     closeButton.addEventListener("click", () => closeViewer());
     overlay.onclick = (e) => {
-      if (e.target === overlay) closeViewer();
+      if (e.target !== overlay) return;
+      const rect = overlay.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) closeViewer();
     };
 
     // Listen on document, not the overlay: focus can land on <body> (tab
     // switch, backdrop click) and the viewer keys must keep working.
     const onKeys = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLMediaElement && e.key !== "Escape") return;
       if (e.key === "Escape") closeViewer();
       else if (e.key === "ArrowLeft") show(index - 1);
       else if (e.key === "ArrowRight") show(index + 1);
@@ -1341,6 +1314,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     }
 
     function updatePosition(): void {
+      navigation.hidden = list.length <= 1;
       posLabel.textContent = `${index + 1} / ${list.length}`;
       prevButton.disabled = index === 0;
       nextButton.disabled = index === list.length - 1;
@@ -1370,8 +1344,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       body.replaceChildren();
       note.textContent = "";
       bar.style.width = "0%";
-      kindChip.className = `kind kind-${entry.kind}`;
-      kindChip.textContent = entry.kind;
+      body.scrollTop = overlay.scrollTop = 0;
+      overlay.dataset.kind = entry.kind;
       nameLabel.textContent = name;
       sizeLabel.textContent = fmtSize(entry.size);
       updatePosition();
