@@ -33,7 +33,8 @@ import {
   LEVELS,
   PREVIEWABLE,
   levelAllows,
-  sanitizeManifest,
+  PAGE_LIMIT,
+  SnapshotBuffer,
   validFileHeadSize,
   type FileEntry,
   type FileKind,
@@ -48,6 +49,7 @@ import { createZip, ZipStream, type ZipEntry, type ZipWrite } from "./zip";
 interface Transfer {
   id: number;
   path: string;
+  stale?: boolean;
   expected: number;
   mime: string;
   chunks: ArrayBuffer[];
@@ -126,6 +128,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   let dc: RTCDataChannel | null = null;
   let level: Level | null = null;
   let manifest: FileEntry[] = [];
+  const snapshot = new SnapshotBuffer();
+  let pageTimer = 0;
   let cwd = "";
   let nextId = 1;
   let inflight: Transfer | null = null;
@@ -250,7 +254,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       channel.onclose = () => {
         if (!ended) fail("The sender went offline. This share has ended.");
       };
-      channel.send(JSON.stringify({ t: "hello", token, flow: true }));
+      channel.send(JSON.stringify({ t: "hello", token, flow: true, pages: true }));
     })
     .catch(() => fail("Peer connection failed."));
 
@@ -258,6 +262,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (ended) return;
     if (terminal) {
       ended = true;
+      window.clearTimeout(pageTimer);
       ring.className = "ring ended";
       title.textContent = "Share ended";
       dc = null;
@@ -288,7 +293,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
 
   function handleMessage(raw: unknown): void {
     if (typeof raw === "string") {
-      if (raw.length > MAX_CONTROL_BYTES) {
+      const bytes = new TextEncoder().encode(raw).length;
+      if (bytes > MAX_CONTROL_BYTES) {
         violation("oversized control message.");
         return;
       }
@@ -297,6 +303,10 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         msg = JSON.parse(raw) as SenderToReceiver;
       } catch {
         return;
+      }
+      if (!msg || typeof msg !== "object") return violation("invalid control message.");
+      if ((msg.t === "manifest-part" || ("offset" in msg && msg.offset !== undefined)) && bytes > PAGE_LIMIT) {
+        return violation("oversized folder page.");
       }
       handleControl(msg);
       return;
@@ -334,8 +344,15 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
 
   function handleControl(msg: SenderToReceiver): void {
     switch (msg.t) {
+      case "manifest-part":
+        if (!snapshot.append(msg.offset, msg.entries)) return violation("invalid folder page.");
+        if (!pageTimer) pageTimer = window.setTimeout(() => violation("incomplete folder list."), 30_000);
+        break;
       case "grant": {
-        const clean = sanitizeManifest(msg.manifest);
+        if (level) return violation("duplicate grant.");
+        window.clearTimeout(pageTimer);
+        pageTimer = 0;
+        const clean = snapshot.finish(msg.manifest, msg.offset);
         if (!clean || !(LEVELS as readonly string[]).includes(msg.level) || typeof msg.name !== "string") {
           violation("malformed grant.");
           return;
@@ -373,18 +390,40 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         fail(msg.reason);
         break;
       case "manifest": {
-        const clean = sanitizeManifest(msg.manifest);
+        window.clearTimeout(pageTimer);
+        pageTimer = 0;
+        const clean = snapshot.finish(msg.manifest, msg.offset);
         if (!clean) {
           violation("malformed manifest.");
           return;
         }
-        manifest = clean;
-        // Drop cached blobs for files that no longer exist.
-        for (const path of [...blobCache.keys()]) {
-          if (!manifest.some((entry) => entry.path === path)) dropCached(path);
+        if (!level) return violation("folder update before grant.");
+        // Legacy updates carry no revision. Invalidate conservatively even
+        // when file name and size match: either may hide changed content.
+        const next = new Map(clean.map((entry) => [entry.path, entry]));
+        const stale = new Set<string>();
+        for (const entry of manifest) {
+          const replacement = next.get(entry.path);
+          if (!replacement || entry.rev === undefined || entry.rev !== replacement.rev ||
+              entry.size !== replacement.size || entry.kind !== replacement.kind) stale.add(entry.path);
         }
+        manifest = clean;
+        for (const path of stale) dropCached(path);
+        if (inflight && !inflight.stale && stale.has(inflight.path)) {
+          inflight.stale = true;
+          // Keep draining the ordered wire. A new request for this path
+          // must queue behind this transfer, never adopt its old promise.
+          if (!inflight.sink) pending.delete(inflight.path);
+        }
+        queue = queue.filter((item) => {
+          if (!stale.has(item.path)) return true;
+          if (!item.sink) pending.delete(item.path);
+          item.reject(new Error("This file changed. Select it again."));
+          return false;
+        });
         if (cwd !== "" && !manifest.some((entry) => entry.path.startsWith(`${cwd}/`))) cwd = "";
         renderBrowser();
+        syncViewer(stale);
         break;
       }
       case "file-head":
@@ -409,7 +448,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           const done = inflight;
           inflight = null;
           clearXferTimer();
-          if (done.sink) {
+          if (done.stale) {
+            done.reject(new Error("This file changed. Select it again."));
+          } else if (done.sink) {
             // Streamed straight to the sink — nothing buffered to wrap or cache,
             // and a streamed transfer is never tracked in `pending`. The resolver
             // ignores the value (bytes are on disk), so reuse EMPTY_RESULT.
@@ -428,7 +469,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           const dead = inflight;
           inflight = null;
           clearXferTimer();
-          if (!dead.sink) pending.delete(dead.path); // streamed transfers aren't in `pending`
+          if (!dead.sink && !dead.stale) pending.delete(dead.path); // streamed transfers aren't in `pending`
           dead.reject(new Error(msg.reason));
           drain();
         }
@@ -477,7 +518,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
 
   /** A click on something already speculatively queued/in-flight adopts it. */
   function promote(path: string, intent: QueueItem["intent"], onProgress: Transfer["onProgress"]): void {
-    if (inflight?.path === path) {
+    if (inflight?.path === path && !inflight.stale && !inflight.sink) {
       // Already on the wire — the intent was sent with the original "get" and
       // can't be changed now, but adopt the live progress callback.
       inflight.onProgress = onProgress;
@@ -515,7 +556,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       resolve: item.resolve,
       reject: item.reject,
     };
-    dc.send(JSON.stringify({ t: "get", id, path: item.path, intent: item.intent }));
+    const rev = manifest.find((entry) => entry.path === item.path)?.rev;
+    dc.send(JSON.stringify({ t: "get", id, path: item.path, rev, intent: item.intent }));
     armXferTimer();
   }
 
@@ -528,7 +570,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       if (!inflight) return;
       const dead = inflight;
       inflight = null;
-      if (!dead.sink) pending.delete(dead.path);
+      if (!dead.sink && !dead.stale) pending.delete(dead.path);
       dead.reject(new Error("Transfer stalled — the sender stopped responding."));
       drain();
     }, TRANSFER_STALL_MS);
@@ -937,11 +979,15 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     // it may be streaming (streamed transfers aren't in `pending`, so the request
     // wouldn't dedupe). Folder navigation above stays available.
     if (downloading) return;
-    const list = currentRows
+    const list = viewerEntries();
+    openViewer(list, list.indexOf(row.entry));
+  }
+
+  function viewerEntries(): FileEntry[] {
+    return currentRows
       .filter((r): r is Extract<Row, { type: "file" }> => r.type === "file")
       .filter((r) => level !== "view" || PREVIEWABLE.has(r.entry.kind))
       .map((r) => r.entry);
-    openViewer(list, list.indexOf(row.entry));
   }
 
   function renderRow(row: Row): HTMLElement {
@@ -1087,6 +1133,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
 
   // ----- viewer ------------------------------------------------------------
   let closeViewer: () => void = () => {};
+  let syncViewer: (stale: Set<string>) => void = () => {};
 
   function skeletonFor(kind: FileKind): HTMLElement {
     if (kind === "image" || kind === "media") return el("div", { class: "skel skel-box" });
@@ -1156,7 +1203,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       releasePreviewResources();
       document.removeEventListener("keydown", onKeys);
       closeViewer = () => {};
-      restoreFocus?.focus();
+      syncViewer = () => {};
+      (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? searchInput).focus();
     };
     closeButton.addEventListener("click", () => closeViewer());
     overlay.addEventListener("click", (e) => {
@@ -1200,6 +1248,25 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       });
     }
 
+    function updatePosition(): void {
+      posLabel.textContent = `${index + 1} / ${list.length}`;
+      prevButton.disabled = index === 0;
+      nextButton.disabled = index === list.length - 1;
+    }
+
+    syncViewer = (stale) => {
+      const active = list[index];
+      if (!active) return closeViewer();
+      list = viewerEntries();
+      index = list.findIndex((entry) => entry.path === active.path);
+      if (index < 0) return closeViewer();
+      if (!stale.has(active.path)) return updatePosition();
+      // Legacy senders have no revision number. Keep the viewer open but
+      // fetch again because a same-size replacement is indistinguishable.
+      if (active.rev === undefined) show(index);
+      else closeViewer();
+    };
+
     function show(next: number): void {
       const entry = list[next];
       if (!entry) return;
@@ -1215,9 +1282,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       kindChip.textContent = entry.kind;
       nameLabel.textContent = name;
       sizeLabel.textContent = fmtSize(entry.size);
-      posLabel.textContent = `${index + 1} / ${list.length}`;
-      prevButton.disabled = index === 0;
-      nextButton.disabled = index === list.length - 1;
+      updatePosition();
 
       if (!PREVIEWABLE.has(entry.kind)) {
         progress.hidden = true;

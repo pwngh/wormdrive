@@ -24,6 +24,7 @@ import { BUFFER_HIGH, BUFFER_LOW, ICE_SERVERS, type SignalData } from "./protoco
 import type { Signal } from "./signaling";
 
 export interface Peer {
+  readonly pc: RTCPeerConnection;
   /** Resolves once the data channel is open. */
   channel: Promise<RTCDataChannel>;
   /** Feed signaling payloads addressed to this peer. */
@@ -113,6 +114,7 @@ export function offerPeer(signal: Signal, peerId: string): Peer {
   };
 
   return {
+    pc,
     channel,
     handleSignal: (data) => {
       void applySignal(pc, pendingIce, data);
@@ -178,6 +180,7 @@ export function answerPeer(signal: Signal, hostId: string): Peer {
   };
 
   return {
+    pc,
     channel,
     handleSignal: (data) => {
       void handleSignal(data);

@@ -360,6 +360,28 @@ try {
   await viewer.waitForFunction((needle) => document.body.innerText.includes(needle), { timeout: 20000 }, TEXT);
   if (await viewer.evaluate(hasDownloadButton)) throw new Error("view link must NOT expose a Download control");
   ok("view link previews but offers no Download control (preview-only enforced)");
+
+  // Keep the current preview while its neighbors change. Replace a cached
+  // entry with the same name and byte count, then open the new revision.
+  const update = (files) => sender.evaluate((files) => {
+    const input = document.querySelector("input[type=file][multiple]");
+    const data = new DataTransfer();
+    for (const [name, text] of files) data.items.add(new File([text], name));
+    input.files = data.files;
+    input.dispatchEvent(new Event("change"));
+    return [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Open share")?.disabled;
+  }, files);
+  if (!await update([["notes.txt", "added"], ["secret.bin", "replaced"]])) throw new Error("live share reopened");
+  await viewer.waitForFunction(hasRow, { timeout: 10000 }, "notes.txt");
+  if (!await viewer.evaluate((text) => document.querySelector(".overlay-body")?.textContent.includes(text), TEXT)) {
+    throw new Error("unrelated update interrupted the preview");
+  }
+  const revised = TEXT.replace("HELLO", "FRESH");
+  await update([["hello.txt", revised]]);
+  await viewer.waitForSelector(".overlay[hidden]");
+  await viewer.evaluate(clickRow, "hello.txt");
+  await viewer.waitForFunction((text) => document.body.innerText.includes(text), { timeout: 10000 }, revised);
+  ok("unrelated changes preserved the preview and equal-size replacement invalidated the cache");
   await viewer.close();
 
   // ---- receiver: a spreadsheet renders via the off-main-thread parser worker ----

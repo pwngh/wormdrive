@@ -24,9 +24,12 @@ import {
   LEVEL_BLURB,
   LEVEL_LABEL,
   MAX_MANIFEST_ENTRIES,
+  SNAPSHOT_LIMIT,
+  entryBytes,
   creditExhausted,
   levelAllows,
   permissionDenial,
+  snapshotFrames,
   type Level,
   type ReceiverToSender,
   type SenderToReceiver,
@@ -55,6 +58,7 @@ interface PeerCtx {
   busy: boolean;
   // Whether this receiver advertised ack-based flow control in its `hello`.
   flowControl: boolean;
+  pages: boolean;
   // Per-transfer credit state while serving a file; null between transfers.
   flow: Flow | null;
 }
@@ -87,6 +91,9 @@ const COUNTDOWN_TICK_MS = 1000; // self-destruct countdown refresh cadence
 export function mountSender(root: HTMLElement): void {
   // ----- state -------------------------------------------------------------
   const staged = new Map<string, File>();
+  const revisions = new Map<string, number>();
+  let revision = 0;
+  const snapshot = () => toManifest(staged).map((entry) => ({ ...entry, rev: revisions.get(entry.path) }));
   const peers = new Map<string, PeerCtx>();
   let signal: Signal | null = null;
   let shareId = "";
@@ -205,6 +212,10 @@ export function mountSender(root: HTMLElement): void {
   function addStaged(items: Staged[]): void {
     if (items.length === 0) return;
     let dropped = 0;
+    const replaced = new Set<string>();
+    const sizes = new Map(snapshot().map((entry) => [entry.path, entryBytes(entry)]));
+    let bytes = 0;
+    for (const size of sizes.values()) bytes += size;
     for (const { path, file } of items) {
       const clean = path.replace(/^\/+/, "");
       // Mirror the receiver's manifest path-shape validation (sanitizeManifest in
@@ -226,22 +237,33 @@ export function mountSender(root: HTMLElement): void {
         dropped += 1;
         continue;
       }
+      const size = entryBytes({ path: clean, kind: classify(clean), size: file.size, rev: revision + 1 });
+      const next = bytes - (sizes.get(clean) ?? 0) + size;
+      if (next > SNAPSHOT_LIMIT) {
+        dropped++;
+        continue;
+      }
+      sizes.set(clean, size);
+      bytes = next;
+      if (staged.has(clean)) replaced.add(clean);
       staged.set(clean, file);
+      revisions.set(clean, ++revision);
     }
     if (dropped > 0) {
-      showNotice(`A share is capped at ${MAX_MANIFEST_ENTRIES} files — ${dropped} were not added.`);
+      showNotice(`${dropped} files skipped. Keep the list under ${MAX_MANIFEST_ENTRIES} files and 4 MiB of metadata.`);
     }
     const first = items[0];
     if (first && nameInput.value === "Shared files") {
       const top = first.path.split("/")[0];
-      if (top && first.path.includes("/")) nameInput.value = top;
+      if (top && first.path.includes("/")) nameInput.value = top.slice(0, 80);
     }
     renderStaged();
-    if (live) broadcastManifest();
+    if (live) broadcastManifest(replaced);
   }
 
   function removeStaged(path: string): void {
     staged.delete(path);
+    revisions.delete(path);
     renderStaged();
     if (live) broadcastManifest();
   }
@@ -279,7 +301,7 @@ export function mountSender(root: HTMLElement): void {
       );
     }
     totalLine.textContent = `${manifest.length} file${manifest.length === 1 ? "" : "s"} · ${fmtSize(total)}`;
-    openButton.disabled = false;
+    openButton.disabled = live || signal !== null;
   }
 
   fileInput.addEventListener("change", () => {
@@ -326,6 +348,7 @@ export function mountSender(root: HTMLElement): void {
   window.addEventListener("beforeunload", unloadGuard);
 
   async function openShare(): Promise<void> {
+    if (live || signal || !staged.size) return;
     openButton.disabled = true;
     shareId = randomId(9);
     tokens = {
@@ -444,7 +467,7 @@ export function mountSender(root: HTMLElement): void {
   function acceptPeer(peerId: string): void {
     if (!signal || peers.has(peerId)) return;
     const peer = offerPeer(signal, peerId);
-    const ctx: PeerCtx = { id: peerId, peer, dc: null, level: null, busy: false, flowControl: false, flow: null };
+    const ctx: PeerCtx = { id: peerId, peer, dc: null, level: null, busy: false, flowControl: false, pages: false, flow: null };
     peers.set(peerId, ctx);
     renderPeers();
 
@@ -469,7 +492,23 @@ export function mountSender(root: HTMLElement): void {
   }
 
   function sendCtl(ctx: PeerCtx, msg: SenderToReceiver): void {
-    if (ctx.dc?.readyState === "open") ctx.dc.send(JSON.stringify(msg));
+    if (ctx.dc?.readyState !== "open") return;
+    try {
+      if (msg.t === "grant" || msg.t === "manifest") {
+        const frames = snapshotFrames(msg, ctx.pages, ctx.peer.pc.sctp?.maxMessageSize ?? CHUNK_SIZE);
+        if (!frames) {
+          ctx.level = null;
+          ctx.dc.send(JSON.stringify({ t: "deny", reason: "Folder list too large for this connection. Update both tabs or share a smaller folder." }));
+          window.setTimeout(() => dropPeer(ctx.id), DENY_DROP_MS);
+          return;
+        }
+        for (const frame of frames) ctx.dc.send(frame);
+      } else {
+        ctx.dc.send(JSON.stringify(msg));
+      }
+    } catch {
+      dropPeer(ctx.id);
+    }
   }
 
   async function handleMessage(ctx: PeerCtx, raw: unknown): Promise<void> {
@@ -488,7 +527,9 @@ export function mountSender(root: HTMLElement): void {
       return;
     }
 
+    if (!msg || typeof msg !== "object") return;
     if (msg.t === "hello") {
+      if (ctx.level) return;
       if (!tokens || typeof msg.token !== "string") return;
       // Test the presented token against every level with a constant-time
       // compare, and don't break on the first hit: a short-circuit would leak
@@ -505,11 +546,12 @@ export function mountSender(root: HTMLElement): void {
       }
       ctx.level = granted;
       ctx.flowControl = msg.flow === true;
+      ctx.pages = msg.pages === true;
       sendCtl(ctx, {
         t: "grant",
         level: granted,
         name: nameInput.value.trim() || "Shared files",
-        manifest: toManifest(staged),
+        manifest: snapshot(),
       });
       renderPeers();
       return;
@@ -520,7 +562,7 @@ export function mountSender(root: HTMLElement): void {
     if (msg.t === "get") {
       if (typeof msg.path !== "string" || msg.path.length > 4096) return;
       const file = staged.get(msg.path);
-      if (!file) {
+      if (!file || (msg.rev !== undefined && msg.rev !== revisions.get(msg.path))) {
         sendCtl(ctx, { t: "file-err", id: msg.id, reason: "Gone — that file was destroyed." });
         return;
       }
@@ -635,9 +677,14 @@ export function mountSender(root: HTMLElement): void {
     });
   }
 
-  function broadcastManifest(): void {
-    const manifest = toManifest(staged);
+  function broadcastManifest(replaced = new Set<string>()): void {
+    const manifest = snapshot();
     for (const ctx of peers.values()) {
+      // Older receivers evict only vanished paths, so remove overwritten
+      // names in a separate snapshot before republishing their new content.
+      if (ctx.level && !ctx.pages && replaced.size) {
+        sendCtl(ctx, { t: "manifest", manifest: manifest.filter((row) => !replaced.has(row.path)) });
+      }
       if (ctx.level) sendCtl(ctx, { t: "manifest", manifest });
     }
   }
@@ -686,7 +733,10 @@ export function mountSender(root: HTMLElement): void {
     if (destructTimer) window.clearTimeout(destructTimer);
     if (countdownTimer) window.clearInterval(countdownTimer);
     destructAt = 0;
-    if (wipeFiles) staged.clear();
+    if (wipeFiles) {
+      staged.clear();
+      revisions.clear();
+    }
     renderStaged();
     livePanel.hidden = true;
     linksBox.replaceChildren();
