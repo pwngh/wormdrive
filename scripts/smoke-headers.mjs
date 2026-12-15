@@ -4,7 +4,7 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
@@ -52,9 +52,9 @@ await new Promise((resolve, reject) => {
 
 // Raw GET: `path` is sent verbatim so encoded traversal / malformed paths reach
 // the server un-normalized (the whole point of the traversal + %-encoding cases).
-const get = (path) =>
+const get = (path, method = "GET") =>
   new Promise((resolve, reject) => {
-    const req = request({ host: "127.0.0.1", port: PORT, path, method: "GET" }, (res) => {
+    const req = request({ host: "127.0.0.1", port: PORT, path, method }, (res) => {
       let body = "";
       res.on("data", (c) => (body += c));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body }));
@@ -76,6 +76,10 @@ assert(
   csp.includes("default-src 'self'") && csp.includes("object-src 'none'") && csp.includes("frame-ancestors 'none'"),
   "/ carries the locked-down CSP",
 );
+assert(
+  csp.split("; ").includes("script-src 'self'") && csp.split("; ").includes("connect-src 'self' ws: wss:"),
+  "script and connection policies match the strict build",
+);
 assert(idx.headers["x-content-type-options"] === "nosniff", "/ x-content-type-options: nosniff");
 assert(idx.headers["x-frame-options"] === "DENY", "/ x-frame-options: DENY");
 assert(idx.headers["referrer-policy"] === "no-referrer", "/ referrer-policy: no-referrer");
@@ -84,12 +88,19 @@ assert((idx.headers["cache-control"] || "").includes("no-cache"), "/ index.html 
 // 2. content-hashed assets are immutably cached.
 const assetsDir = join(dist, "assets");
 const asset = existsSync(assetsDir) ? readdirSync(assetsDir).find((f) => f.endsWith(".js")) : null;
-if (asset) {
-  const a = await get(`/assets/${asset}`);
-  assert(a.status === 200 && (a.headers["cache-control"] || "").includes("immutable"), "hashed asset is immutable-cached");
-} else {
-  console.log("skip: no built asset found to check immutable caching");
+assert(Boolean(asset), "build contains a JavaScript asset");
+const a = await get(`/assets/${asset}`);
+assert(a.status === 200 && (a.headers["cache-control"] || "").includes("immutable"), "hashed asset is immutable-cached");
+const head = await get(`/assets/${asset}`, "HEAD");
+assert(head.status === 200 && !head.body && head.headers["content-length"] === a.headers["content-length"],
+  "HEAD reports the same size without sending a body");
+
+for (const path of ["/og.png", "/og.svg", "/fonts/space-grotesk-var.woff2"]) {
+  const response = await get(path);
+  assert(response.status === 200 && response.headers["cache-control"] === "no-cache", `${path} revalidates`);
 }
+assert((await get("/assets/missing-12345678.js")).status === 404, "missing script never returns the SPA");
+assert((await get("/fonts/missing.woff2")).status === 404, "missing font never returns the SPA");
 
 // 3. encoded ../ traversal is refused before it can escape dist/.
 const trav = await get("/%2e%2e/%2e%2e/%2e%2e/etc/passwd");
