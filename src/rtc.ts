@@ -22,6 +22,20 @@
 
 import { BUFFER_HIGH, BUFFER_LOW, ICE_SERVERS, type SignalData } from "./protocol";
 import type { Signal } from "./signaling";
+import { configuredIce } from "./ice";
+
+// A join acknowledgment precedes any relayed SDP. Apply the server's
+// settings before gathering candidates. Only an absent override selects
+// default STUN, so broken custom settings never fall back to Google.
+function configureIce(pc: RTCPeerConnection, settings: unknown): void {
+  const iceServers = settings === undefined ? ICE_SERVERS : configuredIce(settings, Date.now()) ?? [];
+  if (pc.signalingState === "closed") return;
+  try {
+    pc.setConfiguration({ iceServers });
+  } catch {
+    // Invalid settings leave host candidates only.
+  }
+}
 
 export interface Peer {
   readonly pc: RTCPeerConnection;
@@ -51,6 +65,7 @@ async function applySignal(
   pending: RTCIceCandidateInit[],
   data: SignalData,
 ): Promise<void> {
+  if (!data || typeof data !== "object") return;
   if (data.desc) {
     // The relay forwards SignalData opaquely, so a malformed/hostile `desc`
     // can make setRemoteDescription reject. Swallow it (as we already do for
@@ -72,7 +87,7 @@ async function applySignal(
       await pc.addIceCandidate(data.candidate).catch(() => undefined);
     } else {
       // No remote description yet — hold the candidate for the flush above.
-      pending.push(data.candidate);
+      if (pending.length < 64) pending.push(data.candidate);
     }
   }
 }
@@ -86,8 +101,9 @@ async function applySignal(
  * rather than offering eagerly so the offer fires after the channel is wired,
  * which keeps a single clean negotiation cycle.
  */
-export function offerPeer(signal: Signal, peerId: string): Peer {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+export function offerPeer(signal: Signal, peerId: string, ice: unknown): Peer {
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  configureIce(pc, ice);
   const pendingIce: RTCIceCandidateInit[] = [];
   wireIce(pc, signal, peerId);
 
@@ -143,7 +159,8 @@ export function offerPeer(signal: Signal, peerId: string): Peer {
  * hang the 'channel' promise forever.
  */
 export function answerPeer(signal: Signal, hostId: string): Peer {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  signal.on("joined", (msg) => configureIce(pc, msg.ice));
   const pendingIce: RTCIceCandidateInit[] = [];
   wireIce(pc, signal, hostId);
 
@@ -167,6 +184,7 @@ export function answerPeer(signal: Signal, hostId: string): Peer {
   // relay our answer. Bare ICE payloads also flow through here but must not
   // trigger an answer, hence the 'type === "offer"' guard.
   const handleSignal = async (data: SignalData) => {
+    if (!data || typeof data !== "object") return;
     await applySignal(pc, pendingIce, data);
     if (data.desc?.type === "offer") {
       try {

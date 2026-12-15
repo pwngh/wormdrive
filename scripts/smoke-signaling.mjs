@@ -14,6 +14,7 @@
 // shareId, peer-may-only-address-host routing, and the room cap + role-grace
 // reaper via env-overridable caps).
 // Hermetic: spawns its own signaling server(s) on test ports, kills them on exit.
+import { createHmac, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -37,7 +38,11 @@ const waitBanner = (srv) =>
     srv.on("exit", (code) => reject(new Error(`server exited early (${code})`)));
   });
 
-const server = startServer({ PORT });
+const fixtureSecret = randomBytes(32).toString("hex");
+const server = startServer({
+  PORT, WORMDRIVE_STUN: "off",
+  WORMDRIVE_TURN: "turns:example.test:5349", WORMDRIVE_TURN_SECRET: fixtureSecret,
+});
 process.on("exit", () => { server.kill(); extraServers.forEach((s) => s.kill()); });
 await waitBanner(server);
 
@@ -121,12 +126,25 @@ assert(typeof joined.peerId === "string", "peer join → joined with peerId");
 assert(/^[a-zA-Z0-9_-]{16}$/.test(joined.peerId), "peer id is opaque base64url");
 const announced = await announcedP;
 assert(announced.peerId === joined.peerId, "host notified of peer");
+for (const { ice } of [joined, announced]) {
+  const { iceServers, expiresAt } = ice;
+  const [relay] = iceServers;
+  assert(iceServers.length === 1 && relay.urls === "turns:example.test:5349", "custom TURN with external STUN disabled");
+  assert(expiresAt > Date.now() && expiresAt <= Date.now() + 3_600_000 && relay.username.startsWith(expiresAt / 1000 + ":"),
+    "TURN credentials expire within an hour");
+  assert(!JSON.stringify(ice).includes(fixtureSecret) &&
+    relay.credential === createHmac("sha1", fixtureSecret).update(relay.username).digest("base64"),
+    "TURN credential is signed without sending the secret");
+}
+assert(joined.ice.iceServers[0].username !== announced.ice.iceServers[0].username, "unique credentials per endpoint");
 
 // join to a nonexistent room
 const lost = connect(URL);
 await open(lost);
 lost.send(JSON.stringify({ t: "join", shareId: "nope" }));
-assert((await wait(lost, (m) => m.t === "error")).reason === "no-such-share", "bad shareId → no-such-share");
+const missing = await wait(lost, (m) => m.t === "error");
+assert(missing.reason === "no-such-share", "bad shareId → no-such-share");
+assert(!missing.ice, "rejected joins receive no ICE settings");
 lost.close();
 
 // signal relay peer → host and host → peer

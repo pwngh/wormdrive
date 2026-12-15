@@ -144,8 +144,18 @@ try {
 
   // ---- download: the toolbar streams the folder/file straight to disk ----
   const dl = await browser.newPage();
+  await dl.evaluateOnNewDocument(() => {
+    window.WebSocket = class extends WebSocket {
+      constructor(...args) {
+        super(...args);
+        window.relaySocket = this;
+      }
+    };
+  });
   await dl.goto(links.download, { waitUntil: "domcontentloaded" });
   await dl.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+  await dl.evaluate(() => window.relaySocket.close());
+  await dl.waitForFunction(() => window.relaySocket.readyState === WebSocket.CLOSED);
   // Mock the File System Access API so the stream lands in memory we can inspect.
   // This drives the REAL streaming path: transfer sink → ZipStream → writable,
   // i.e. bytes never buffer into a Blob (the multi-gigabyte-safe path).
@@ -191,6 +201,8 @@ try {
   if (zip.toString("utf8", dataAt, dataAt + TEXT.length) !== TEXT)
     throw new Error("download-all: hello.txt content is corrupted inside the zip");
   ok("download-all streamed the whole folder to disk as a valid zip (3 files, content intact)");
+
+  ok("the transfer completed after the receiver lost its signaling socket");
 
   // A single file streams straight to disk with no zip wrapper. Filter to one
   // file so the button collapses to a single direct download.
@@ -404,9 +416,11 @@ try {
   await manager.evaluate(() => {
     [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Destroy share"))?.click();
   });
-  await witness.waitForFunction(() => document.body.innerText.includes("destroyed"), { timeout: 20000 });
+  await witness.bringToFront();
+  await witness.waitForFunction(() => document.body.innerText.includes("destroyed"), { timeout: 20000, polling: 100 });
   ok("manage link destroyed the share — connected peers were notified");
-  await sender.waitForFunction(() => document.body.innerText.includes("Destroyed remotely"), { timeout: 20000 });
+  await sender.bringToFront();
+  await sender.waitForFunction(() => document.body.innerText.includes("Destroyed remotely"), { timeout: 20000, polling: 100 });
   ok("sender honored the remote destroy and ended the share");
   await witness.close();
   await manager.close();

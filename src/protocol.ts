@@ -44,8 +44,10 @@ export const TEXT_PREVIEW_CAP = 1.5 * 1024 * 1024;
  *  any manifest larger. Both must agree or honest large folders disconnect. */
 export const MAX_MANIFEST_ENTRIES = 5000;
 
-/** STUN only by default. Behind symmetric NAT on both ends you would add a
- *  TURN server here — see README "Networking". */
+/** Time from initial contact to a valid grant, including any manifest pages. */
+export const HANDSHAKE_MS = 45_000;
+
+/** Used only when the server reports default settings. Runtime overrides arrive with the join. */
 export const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
 ];
@@ -213,8 +215,8 @@ export type ClientToServer =
 
 export type ServerToClient =
   | { t: "created" }
-  | { t: "joined"; peerId: string }
-  | { t: "peer"; peerId: string }
+  | { t: "joined"; peerId: string; ice?: unknown }
+  | { t: "peer"; peerId: string; ice?: unknown }
   | { t: "signal"; from: string; data: SignalData }
   | { t: "peer-gone"; peerId: string }
   | { t: "gone" }

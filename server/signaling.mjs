@@ -22,6 +22,7 @@ import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { WebSocketServer } from "ws";
+import { settingsForJoin } from "./ice.mjs";
 import { admit, budget, canCreate, intCap, reapSources } from "./admission.mjs";
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -183,8 +184,9 @@ function handleMessage(ws, msg) {
       const peerId = randomBytes(12).toString("base64url");
       room.peers.set(peerId, ws);
       ws.role = { kind: "peer", shareId: msg.shareId, peerId };
-      send(ws, { t: "joined", peerId });
-      send(room.host, { t: "peer", peerId });
+      const ice = settingsForJoin(ws.source);
+      send(ws, { t: "joined", peerId, ice: ice.peer });
+      send(room.host, { t: "peer", peerId, ice: ice.host });
       return;
     }
     case "signal": {

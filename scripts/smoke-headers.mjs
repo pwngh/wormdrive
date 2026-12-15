@@ -68,6 +68,13 @@ const assert = (cond, label) => {
   console.log(`ok: ${label}`);
 };
 
+// The public HTTP server must never provide runtime TURN credentials.
+for (const method of ["GET", "HEAD"]) {
+  const settings = await get("/ice", method);
+  assert(!settings.headers["content-type"]?.includes("application/json") && !settings.body.includes("credential"),
+    method + " /ice does not issue credentials");
+}
+
 // 1. index carries the locked-down security headers + no-cache.
 const idx = await get("/");
 assert(idx.status === 200, "GET / → 200");

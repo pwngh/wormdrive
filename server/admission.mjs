@@ -55,6 +55,7 @@ export function admit(request, count) {
       start: budget(intCap(process.env.WORMDRIVE_STARTS_PER_MINUTE, 120 * scale), 60_000),
       create: budget(30 * scale, 60_000),
       join: budget(120 * scale, 60_000),
+      turn: budget(48, 60_000),
       frames: budget(1024 * scale, 10_000),
       bytes: budget(4 * 1024 * 1024 * scale, 10_000),
     };

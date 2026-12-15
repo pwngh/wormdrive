@@ -417,6 +417,7 @@ select.field {
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, color 0.15s;
 }
 .btn:hover:not(:disabled) { border-color: var(--accent); }
+.btn[hidden] { display: none; }
 .btn:disabled { opacity: 0.45; cursor: default; }
 .btn.primary {
   background: var(--accent);
