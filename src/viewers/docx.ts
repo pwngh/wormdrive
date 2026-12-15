@@ -13,13 +13,13 @@ import { documentFrame, parseOffice } from "./office";
 
 const DOC_CSS = `
   :root { color-scheme: dark; }
-  body { margin: 0; padding: 28px; background: #161B22; color: #E8E4D8; max-width: 760px;
-         font: 15px/1.65 Georgia, "Times New Roman", serif; }
-  h1, h2, h3, h4 { font-family: "Space Grotesk", system-ui, sans-serif; line-height: 1.25; }
+  body { margin: 0 auto; padding: clamp(16px, 4vw, 32px); background: #101721; color: #e4e7ec;
+         max-width: 74ch; font: 17px/1.65 Georgia, "Times New Roman", serif; overflow-wrap: anywhere; }
+  h1, h2, h3, h4 { font-family: system-ui, sans-serif; line-height: 1.25; letter-spacing: -.02em; }
   img { max-width: 100%; height: auto; }
   table { border-collapse: collapse; }
   td, th { border: 1px solid #2C333D; padding: 4px 10px; }
-  a { color: #F5A524; }
+  a { color: #afc6db; }
 `;
 
 export async function renderDocx(container: HTMLElement, blob: Blob, signal: AbortSignal): Promise<void> {

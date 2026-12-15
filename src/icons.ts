@@ -30,9 +30,18 @@ const FILE_CORNER = "M13 2.5V8h5.5";
 // in sequence; `satisfies` pins the value shape without widening the key union, so
 // `IconName` below stays exactly the set of names defined here.
 const PATHS = {
-  folder: [
-    "M3 18.5V6a1.5 1.5 0 0 1 1.5-1.5h4.3L11 7.1h8.5A1.5 1.5 0 0 1 21 8.6v9.9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5Z",
-  ],
+  folder: ["m3.4 18.6-1.8-12A2.7 2.7 0 0 1 4.3 3.5h3.2c2.3 0 2.5 2.24 4.8 2.24h6.08c1.61 0 2.48 1.1 2.68 2.6l.19 1.5M3.55 17.43l2.61-5.12a3.96 3.96 0 0 1 3.56-2.18h11.1c1.68 0 2.22 1.05 1.58 2.5l-2.51 5.63a3.64 3.64 0 0 1-3.38 2.24H5.43c-1.62 0-2.57-1.23-1.88-3.07Z"],
+  copy: ["M8.7 4.6a3.13 3.13 0 0 1 3.46-2.23l6.44.54a3.22 3.22 0 0 1 3 3.48l-.54 6.4a3.43 3.43 0 0 1-1.61 2.65M2.7 10.36c-.15-2.18 1.1-3.6 3.26-3.78l5.19-.41c.95-.08 1.58.15 2.37.8l2.44 2.05c.71.6 1 1.25 1.08 2.2l.5 6.04a3.42 3.42 0 0 1-3.16 3.81l-7.33.61a3.42 3.42 0 0 1-3.78-3.19ZM11.17 6.42l.17 2.04a2.15 2.15 0 0 0 2.43 2.04l2.82-.23"],
+  play: ["M6.5 6.1c0-1.2 1.14-1.9 2.17-1.3l10.07 5.92c1.03.61 1.03 1.96 0 2.56L8.67 19.2c-1.03.6-2.17-.1-2.17-1.3Z"],
+  pause: ["M8.2 4.7v14.6M15.8 4.7v14.6"],
+  frames: ["M3 8V5a1.7 1.7 0 0 1 1.7-1.7H8M16 3.3h3.3A1.7 1.7 0 0 1 21 5v3M3 16v3a1.7 1.7 0 0 0 1.7 1.7H8M16 20.7h3.3A1.7 1.7 0 0 0 21 19v-3"],
+  pen: ["M4 15 16 3l5 5-12 12-6 1zM13 6l5 5"],
+  menu: ["M2.7 6.3a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0ZM14.1 6.3a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0ZM2.7 17.7a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0ZM14.1 17.7a3.6 3.6 0 1 0 7.2 0a3.6 3.6 0 1 0-7.2 0Z"],
+  plus: ["M12 4v16M4 12h16"],
+  arrow: ["M4 12h16m-6-6 6 6-6 6"],
+  "chev-d": ["M7 10l5 5 5-5"],
+  check: ["M5 12l4 4L19 6"],
+  download: ["M12 3v13m-5-5 5 5 5-5M4 16v4h16v-4"],
   file: [FILE_OUTLINE, FILE_CORNER],
   "file-lines": [FILE_OUTLINE, FILE_CORNER, "M9 13.5h6", "M9 17h4"],
   code: ["m8.5 9-3.3 3 3.3 3", "m15.5 9 3.3 3-3.3 3"],
@@ -47,14 +56,9 @@ const PATHS = {
     "M10.2 9.2a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0Z",
     "m5.5 17.5 4.2-5 3.2 3.6 2.4-2.8 3.6 4.2",
   ],
-  play: [
-    "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
-    "M10.2 8.9v6.2l5.1-3.1Z",
-  ],
   x: ["m6.5 6.5 11 11", "m17.5 6.5-11 11"],
   "chev-l": ["M14.5 6.5 9 12l5.5 5.5"],
   "chev-r": ["M9.5 6.5 15 12l-5.5 5.5"],
-  download: ["M12 4.5V15", "M7.5 11l4.5 4.5L16.5 11", "M5 19.5h14"],
   search: ["m15.9 15.9 5.1 5.1", "M10.6 17.2a6.6 6.6 0 1 1 0-13.2 6.6 6.6 0 0 1 0 13.2Z"],
   trash: [
     "M4.5 6.5h15",
@@ -81,7 +85,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 export function icon(name: IconName, cls = "ic"): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("class", `icon ${cls}`);
+  svg.setAttribute("class", `icon ${cls} icon-${name}`);
   svg.setAttribute("aria-hidden", "true");
   for (const d of PATHS[name]) {
     const path = document.createElementNS(SVG_NS, "path");
