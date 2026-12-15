@@ -56,7 +56,12 @@ export class Signal {
       const ws = new WebSocket(`${scheme}://${location.host}${WS_PATH}`);
       this.ws = ws;
       let opened = false;
+      const timeout = window.setTimeout(() => {
+        reject(new Error("connection timed out"));
+        ws.close();
+      }, 15_000);
       ws.onopen = () => {
+        window.clearTimeout(timeout);
         opened = true;
         resolve();
       };
@@ -68,11 +73,18 @@ export class Signal {
         // Once the socket has opened we must NOT detach: an abnormal mid-session
         // drop also fires error-then-close, and there handleClose() is the only
         // thing that drives the sender's keepAlive reconnect.
+        window.clearTimeout(timeout);
         if (!opened) ws.onclose = null;
         reject(new Error("signaling unreachable"));
       };
-      ws.onmessage = (event) => this.dispatch(event.data);
-      ws.onclose = () => this.handleClose();
+      ws.onmessage = (event) => {
+        if (!this.closedByUs && this.ws === ws) this.dispatch(event.data);
+      };
+      ws.onclose = () => {
+        window.clearTimeout(timeout);
+        if (!opened) reject(new Error("signaling closed before opening"));
+        else this.handleClose();
+      };
     });
   }
 
@@ -125,19 +137,22 @@ export class Signal {
     if (this.closedByUs) return;
     this.onDisconnect?.();
     if (!this.reconnect) return;
+    let attempts = 0;
     const retry = () => {
       if (this.closedByUs) return;
       this.connect()
         .then(() => {
+          if (this.closedByUs) return;
           const replay = this.reconnect;
           if (replay) this.send(replay());
           this.onReconnect?.();
         })
         .catch((err) => {
           this.onError?.("reconnect", err);
-          window.setTimeout(retry, RECONNECT_RETRY_MS);
+          const delay = Math.min(30_000, RECONNECT_RETRY_MS * 2 ** Math.min(attempts++, 4));
+          window.setTimeout(retry, delay * (0.75 + Math.random() * 0.25));
         });
     };
-    window.setTimeout(retry, RECONNECT_DELAY_MS);
+    window.setTimeout(retry, RECONNECT_DELAY_MS + Math.random() * 500);
   }
 }

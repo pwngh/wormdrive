@@ -23,6 +23,7 @@ import {
   LEVELS,
   LEVEL_BLURB,
   LEVEL_LABEL,
+  HANDSHAKE_MS,
   MAX_MANIFEST_ENTRIES,
   SNAPSHOT_LIMIT,
   entryBytes,
@@ -35,6 +36,7 @@ import {
   type SenderToReceiver,
 } from "./protocol";
 import { offerPeer, waitForWritable, type Peer } from "./rtc";
+import { wakeControl } from "./wake";
 import { Signal } from "./signaling";
 
 // Per-transfer credit state, live only while serving a file (see the flow-control
@@ -61,6 +63,7 @@ interface PeerCtx {
   // Whether this receiver advertised ack-based flow control in its `hello`.
   flowControl: boolean;
   pages: boolean;
+  handshake?: number;
   // Per-transfer credit state while serving a file; null between transfers.
   flow: Flow | null;
 }
@@ -101,6 +104,7 @@ export function mountSender(root: HTMLElement): void {
   let shareId = "";
   let tokens: Record<Level, string> | null = null;
   let live = false;
+  let openingTimer = 0;
   let destructAt = 0;
   let destructTimer = 0;
   let countdownTimer = 0;
@@ -179,6 +183,7 @@ export function mountSender(root: HTMLElement): void {
   const peersBox = el("div", { class: "peers" });
   const statusLine = el("p", { class: "mono dim status", "aria-live": "polite" });
   const destroyButton = el("button", { class: "btn danger small" }, [icon("trash"), "Destroy share"]);
+  const wake = wakeControl(showNotice);
   const livePanel = el("section", { class: "panel", hidden: true }, [
     el("div", { class: "panel-head" }, [
       el("h2", { class: "panel-title" }, [el("span", { class: "dot live" }), "Share is live"]),
@@ -186,6 +191,7 @@ export function mountSender(root: HTMLElement): void {
     ]),
     linksBox,
     peersBox,
+    wake.button,
     statusLine,
   ]);
 
@@ -359,40 +365,60 @@ export function mountSender(root: HTMLElement): void {
       manage: randomId(16),
     };
 
-    signal = new Signal();
+    const current = new Signal();
+    signal = current;
+    openingTimer = window.setTimeout(() => {
+      if (signal !== current || live) return;
+      showNotice("Opening took too long. Check your connection and try again.");
+      teardown(false);
+    }, HANDSHAKE_MS);
     signal.on("created", () => {
+      window.clearTimeout(openingTimer);
       // The keepAlive replay re-sends `create` on reconnect, so the server
       // re-acks `created`. Don't re-run setup or re-arm the self-destruct.
-      if (live) return;
+      if (live) {
+        setStatus("Ready for new connections.");
+        return;
+      }
       live = true;
       renderLinks();
       renderPeers();
-      setStatus("Listening for peers.");
+      setStatus("Keep this tab open. Sleep or backgrounding can pause a transfer.");
       livePanel.hidden = false;
       dropZone.querySelector(".dropzone-title")!.textContent = "Drop more files to add them";
       armDestruct();
     });
     signal.on("error", (msg) => {
-      showNotice(`Signaling error: ${msg.reason}`);
+      if (live) {
+        setStatus("New connections paused. Existing transfers can continue. Start a new share when they finish.");
+        return;
+      }
+      showNotice(msg.reason === "room-exists"
+        ? "That link is already in use. Open the share again for a new link."
+        : "The service is busy. Try opening the share again in a minute.");
       teardown(false);
     });
-    signal.on("peer", (msg) => acceptPeer(msg.peerId));
+    signal.on("peer", (msg) => acceptPeer(msg.peerId, msg.ice));
     signal.on("signal", (msg) => peers.get(msg.from)?.peer.handleSignal(msg.data));
-    signal.on("peer-gone", (msg) => dropPeer(msg.peerId));
+    signal.on("peer-gone", (msg) => {
+      // A phone losing the signaling socket need not lose a healthy
+      // channel. Only clear incomplete handshakes here.
+      const ctx = peers.get(msg.peerId);
+      if (!ctx?.level || ctx.dc?.readyState !== "open") dropPeer(msg.peerId);
+    });
     signal.onDisconnect = () =>
-      setStatus("Signaling lost — connected peers keep working, reconnecting for new ones…");
-    signal.onReconnect = () => setStatus("Signaling restored.");
+      setStatus("Reconnecting for new visitors. Existing transfers can continue.");
+    signal.onReconnect = () => setStatus("Restoring share links…");
     signal.keepAlive(() => ({ t: "create", shareId }));
 
     try {
-      await signal.connect();
+      await current.connect();
+      if (signal === current) current.send({ t: "create", shareId });
     } catch {
-      showNotice("Could not reach the signaling server. Is it running? (npm run dev)");
-      openButton.disabled = false;
-      signal = null;
-      return;
+      if (signal !== current) return;
+      showNotice("Could not open the share. Check your connection and try again.");
+      teardown(false);
     }
-    signal.send({ t: "create", shareId });
   }
 
   function linkFor(level: Level): string {
@@ -466,29 +492,40 @@ export function mountSender(root: HTMLElement): void {
   }
 
   // ----- peers -------------------------------------------------------------
-  function acceptPeer(peerId: string): void {
-    if (!signal || peers.has(peerId)) return;
-    const peer = offerPeer(signal, peerId);
+  function acceptPeer(peerId: string, ice: unknown): void {
+    // The relay may have dropped a peer whose data channel still works.
+    // Keep the local ceiling even across relay restarts.
+    if (!signal || peers.has(peerId) || peers.size >= 32) return;
+    const peer = offerPeer(signal, peerId, ice);
     const ctx: PeerCtx = { id: peerId, peer, dc: null, level: null, busy: false, flowControl: false, pages: false, flow: null };
     peers.set(peerId, ctx);
+    const release = () => {
+      if (peers.get(peerId) === ctx) dropPeer(peerId);
+    };
+    ctx.handshake = window.setTimeout(release, HANDSHAKE_MS);
+    peer.pc.addEventListener("connectionstatechange", () => {
+      if (peer.pc.connectionState === "failed") release();
+    });
     renderPeers();
 
     void peer.channel
       .then((dc) => {
+        if (peers.get(peerId) !== ctx) return;
         ctx.dc = dc;
         dc.onmessage = (event) => {
           void handleMessage(ctx, event.data);
         };
-        dc.onclose = () => dropPeer(peerId);
+        dc.onclose = release;
         renderPeers();
       })
-      .catch(() => dropPeer(peerId));
+      .catch(release);
   }
 
   function dropPeer(peerId: string): void {
     const ctx = peers.get(peerId);
     if (!ctx) return;
     peers.delete(peerId);
+    window.clearTimeout(ctx.handshake);
     ctx.peer.close();
     renderPeers();
   }
@@ -514,7 +551,7 @@ export function mountSender(root: HTMLElement): void {
   }
 
   async function handleMessage(ctx: PeerCtx, raw: unknown): Promise<void> {
-    if (typeof raw !== "string" || raw.length > 1024 * 1024) return;
+    if (peers.get(ctx.id) !== ctx || typeof raw !== "string" || raw.length > 1024 * 1024) return;
     // Background tabs throttle timers, so the destruct deadline is also
     // enforced here: an expired share must refuse service even if its
     // setTimeout hasn't fired yet.
@@ -546,6 +583,7 @@ export function mountSender(root: HTMLElement): void {
         window.setTimeout(() => dropPeer(ctx.id), DENY_DROP_MS);
         return;
       }
+      window.clearTimeout(ctx.handshake);
       ctx.level = granted;
       ctx.flowControl = msg.flow === true;
       ctx.pages = msg.pages === true;
@@ -738,8 +776,24 @@ export function mountSender(root: HTMLElement): void {
 
   function destroyShare(reason: string): void {
     for (const ctx of peers.values()) {
+      window.clearTimeout(ctx.handshake);
+      ctx.level = null;
+      const channel = ctx.dc;
+      if (channel?.readyState !== "open") {
+        ctx.peer.close();
+        continue;
+      }
+      // Closing the whole connection now can discard the final notice.
+      // Revoke access immediately, then give the ordered channel a bounded
+      // chance to finish closing even if signaling is already unavailable.
+      const timeout = window.setTimeout(() => ctx.peer.close(), 2000);
+      channel.onmessage = null;
+      channel.onclose = () => {
+        window.clearTimeout(timeout);
+        ctx.peer.close();
+      };
       sendCtl(ctx, { t: "destroyed" });
-      ctx.peer.close();
+      channel.close();
     }
     peers.clear();
     teardown(true);
@@ -747,6 +801,8 @@ export function mountSender(root: HTMLElement): void {
   }
 
   function teardown(wipeFiles: boolean): void {
+    window.clearTimeout(openingTimer);
+    wake.reset();
     signal?.send({ t: "close" });
     signal?.close();
     signal = null;

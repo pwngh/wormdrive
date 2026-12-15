@@ -30,6 +30,7 @@ import {
   fitsChunk,
   fitsInMemory,
   FLOW_STALL_MS,
+  HANDSHAKE_MS,
   LEVEL_BLURB,
   LEVEL_LABEL,
   LEVELS,
@@ -98,7 +99,7 @@ const PREFETCH_SCAN_MAX = 768 * 1024; // idle folder scan
 const PREFETCH_SCAN_COUNT = 24;
 
 // Timings (ms).
-const STALL_TIMEOUT_MS = 20_000; // drop the "connecting…" state after this with NAT advice
+const STALL_TIMEOUT_MS = 20_000; // offer help while the handshake can still complete
 // In-transfer liveness watchdog. Longer than the sender's FLOW_STALL_MS so a
 // healthy slow-disk download (which legitimately pauses the sender for credit) is
 // never aborted — bytes resume and re-arm this, or the sender's own stall fires
@@ -226,12 +227,20 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   const signal = new Signal();
   const peer = answerPeer(signal, "host");
 
+  const connectionHelp = "Ask the sender to keep their tab open and awake. If both tabs are open, try a different network.";
+  const retry = el("button", { class: "btn small", hidden: true }, ["Try again"]);
+  retry.addEventListener("click", () => location.reload());
+  browser.append(retry);
+  signal.onDisconnect = () => {
+    if (!level && !ended) fail("Connection interrupted. Check your network and try again.");
+  };
+  peer.pc.addEventListener("connectionstatechange", () => {
+    if (peer.pc.connectionState === "failed" && !ended) fail(connectionHelp);
+  });
+  const deadline = window.setTimeout(() => fail(`Connection timed out. ${connectionHelp}`), HANDSHAKE_MS);
   const stallTimer = window.setTimeout(() => {
     if (!level && !ended) {
-      fail(
-        "Still trying to reach the sender. If this never connects, both ends may be behind strict NAT — see README › Networking (TURN).",
-        false,
-      );
+      fail(`Still trying to connect. ${connectionHelp}`, false);
     }
   }, STALL_TIMEOUT_MS);
 
@@ -239,7 +248,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     fail(
       msg.reason === "no-such-share"
         ? "This share doesn't exist — it may have been destroyed, or the sender's tab is closed."
-        : `Signaling error: ${msg.reason}`,
+        : "This share is busy. Wait a minute and try again.",
     );
   });
   signal.on("gone", () => {
@@ -250,26 +259,32 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   void signal
     .connect()
     .then(() => signal.send({ t: "join", shareId }))
-    .catch(() => fail("Could not reach the signaling server."));
+    .catch(() => fail("Cannot reach the service. Check your connection and try again."));
 
   void peer.channel
     .then((channel) => {
+      if (ended) return channel.close();
       dc = channel;
       channel.onmessage = (event) => handleMessage(event.data);
       channel.onclose = () => {
-        if (!ended) fail("The sender went offline. This share has ended.");
+        if (!ended) fail("The sender went offline. Ask them to reopen the share.");
       };
       channel.send(JSON.stringify({ t: "hello", token, flow: true, pages: true }));
     })
-    .catch(() => fail("Peer connection failed."));
+    .catch(() => fail(connectionHelp));
 
   function fail(text: string, terminal = true): void {
     if (ended) return;
+    retry.hidden = false;
     if (terminal) {
+      window.clearTimeout(stallTimer);
+      window.clearTimeout(deadline);
       ended = true;
       window.clearTimeout(pageTimer);
       ring.className = "ring ended";
-      title.textContent = "Share ended";
+      title.textContent = level ? "Share ended" : "Could not connect";
+      destroySlot.replaceChildren();
+      chipSlot.replaceChildren();
       dc = null;
       peer.close();
       signal.close();
@@ -299,6 +314,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   }
 
   function handleMessage(raw: unknown): void {
+    if (ended) return;
     if (typeof raw === "string") {
       const bytes = new TextEncoder().encode(raw).length;
       if (bytes > MAX_CONTROL_BYTES) {
@@ -368,6 +384,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           return;
         }
         window.clearTimeout(stallTimer);
+        window.clearTimeout(deadline);
+        retry.hidden = true;
         level = msg.level;
         manifest = clean;
         ring.className = "ring live";
@@ -483,7 +501,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         }
         break;
       case "destroyed":
-        fail("This share was destroyed. Files are gone.");
+        fail("This share was destroyed. Ask the sender for a new link.");
+        retry.hidden = true;
         break;
     }
   }
