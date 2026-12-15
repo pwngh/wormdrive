@@ -4,7 +4,7 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
@@ -15,11 +15,14 @@
 // It never sees tokens or file bytes — those travel only over the data channel.
 
 import { createServer } from "node:http";
-import { readFile, stat } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { open } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { WebSocketServer } from "ws";
+import { admit, budget, canCreate, intCap, reapSources } from "./admission.mjs";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const WS_PATH = "/ws";
@@ -55,18 +58,38 @@ const MIME = {
   ".map": "application/json; charset=utf-8",
   ".woff2": "font/woff2",
   ".wasm": "application/wasm",
+  ".txt": "text/plain; charset=utf-8",
 };
 
 // ── rooms ────────────────────────────────────────────────────────────────────
-/** @type {Map<string, { host: import("ws").WebSocket, peers: Map<string, import("ws").WebSocket> }>} */
+/** @type {Map<string, { host: import("ws").WebSocket, peers: Map<string, import("ws").WebSocket>, join: () => boolean }>} */
 const rooms = new Map();
-let nextPeer = 1;
+let pendingBytes = 0;
 
 // Guard every send on OPEN: a socket can close between when we look it up in a
 // room and when we write to it, and ws throws on a send to a closing/closed
 // socket — which here would surface as an uncaught exception.
 function send(ws, msg) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+  if (ws.readyState !== ws.OPEN) return;
+  let frame;
+  try {
+    frame = JSON.stringify(msg);
+  } catch {
+    // Opaque client data may exceed JSON's nesting limit. Drop that frame.
+    return;
+  }
+  writeFrame(ws, frame, "send");
+}
+
+function writeFrame(ws, frame, method) {
+  if (ws.readyState !== ws.OPEN) return;
+  const bytes = Buffer.byteLength(frame) + 10; // include frame header
+  if (ws.bufferedAmount + bytes > 512 * 1024 || pendingBytes + bytes > 16 * 1024 * 1024) {
+    ws.terminate();
+    return;
+  }
+  pendingBytes += bytes;
+  ws[method](frame, () => { pendingBytes -= bytes; });
 }
 
 // Tear down a room and notify its peers. "gone" tells receivers the host is
@@ -75,7 +98,12 @@ function send(ws, msg) {
 function closeRoom(shareId) {
   const room = rooms.get(shareId);
   if (!room) return;
-  for (const peer of room.peers.values()) send(peer, { t: "gone" });
+  room.host.role = undefined;
+  room.host.source.hosts -= 1;
+  for (const peer of room.peers.values()) {
+    peer.role = undefined;
+    send(peer, { t: "gone" });
+  }
   rooms.delete(shareId);
 }
 
@@ -83,10 +111,6 @@ function closeRoom(shareId) {
 // suite can exercise them cheaply (a tiny cap, a short grace) instead of opening
 // 5000 sockets or waiting 30s for the reaper. A malformed override falls back to
 // the default rather than silently disabling the cap (NaN) or zeroing it ("").
-const intCap = (v, d) => {
-  const n = Number(v);
-  return Number.isInteger(n) && n > 0 ? n : d;
-};
 const MAX_PEERS_PER_ROOM = intCap(process.env.WORMDRIVE_MAX_PEERS, 32);
 const MAX_ROOMS = intCap(process.env.WORMDRIVE_MAX_ROOMS, 5000);
 
@@ -100,8 +124,12 @@ function handleMessage(ws, msg) {
     case "create": {
       // Bound the id length before it ever becomes a map key, so a peer can't
       // grow the rooms map's key footprint with an arbitrarily long string.
-      if (typeof msg.shareId !== "string" || msg.shareId.length > 64) return;
+      if (typeof msg.shareId !== "string" || !msg.shareId || msg.shareId.length > 64) return;
       const existing = rooms.get(msg.shareId);
+      if (existing?.host !== ws && !canCreate(ws)) {
+        send(ws, { t: "error", reason: "rate-limited" });
+        return;
+      }
       // Check for a clash BEFORE shedding our own role: a rejected create must
       // not tear down the caller's existing valid room. (Same socket replaying
       // after reconnect is fine; a different live host is the clash.)
@@ -130,9 +158,10 @@ function handleMessage(ws, msg) {
         send(ws, { t: "error", reason: "server-full" });
         return;
       }
+      if (existing?.host !== ws) ws.source.hosts += 1;
       rooms.set(
         msg.shareId,
-        existing?.host === ws ? existing : { host: ws, peers: new Map() }
+        existing?.host === ws ? existing : { host: ws, peers: new Map(), join: budget(64, 60_000) }
       );
       ws.role = { kind: "host", shareId: msg.shareId };
       send(ws, { t: "created" });
@@ -140,6 +169,7 @@ function handleMessage(ws, msg) {
     }
     case "join": {
       if (ws.role) return; // already a host or a peer on this socket
+      if (!ws.source.join()) return send(ws, { t: "error", reason: "rate-limited" });
       const room = rooms.get(msg.shareId);
       if (!room || room.host.readyState !== room.host.OPEN) {
         send(ws, { t: "error", reason: "no-such-share" });
@@ -149,7 +179,8 @@ function handleMessage(ws, msg) {
         send(ws, { t: "error", reason: "room-full" });
         return;
       }
-      const peerId = `p${nextPeer++}`;
+      if (!room.join()) return send(ws, { t: "error", reason: "rate-limited" });
+      const peerId = randomBytes(12).toString("base64url");
       room.peers.set(peerId, ws);
       ws.role = { kind: "peer", shareId: msg.shareId, peerId };
       send(ws, { t: "joined", peerId });
@@ -191,10 +222,10 @@ function handleClose(ws) {
   const role = ws.role;
   if (!role) return;
   if (role.kind === "host") {
-    closeRoom(role.shareId);
+    if (rooms.get(role.shareId)?.host === ws) closeRoom(role.shareId);
   } else {
     const room = rooms.get(role.shareId);
-    if (room) {
+    if (room?.peers.get(role.peerId) === ws) {
       room.peers.delete(role.peerId);
       send(room.host, { t: "peer-gone", peerId: role.peerId });
     }
@@ -203,8 +234,7 @@ function handleClose(ws) {
 
 // ── static serving (production) ─────────────────────────────────────────────
 // Serve ../dist for non-WS requests. Read-only (GET/HEAD), confined to DIST via
-// a normalized-path prefix check so a "../" can't escape the build dir, and any
-// unmatched path falls back to index.html so the client-side router owns routing.
+// a normalized-path prefix check. Only app routes fall back to index.html.
 async function serveStatic(req, res) {
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405, { allow: "GET, HEAD" }).end();
@@ -225,7 +255,7 @@ async function serveStatic(req, res) {
     res.writeHead(400).end();
     return;
   }
-  let filePath = normalize(
+  const filePath = normalize(
     join(DIST, urlPath === "/" ? "index.html" : urlPath)
   );
   if (filePath !== DIST && !filePath.startsWith(DIST + sep)) {
@@ -233,39 +263,52 @@ async function serveStatic(req, res) {
     return;
   }
 
+  // One prior release may still have live tabs importing a viewer for the first time.
+  // Only Vite's single-level fingerprinted files can fall back to dist.old.
+  const hashed = /^\/assets\/[\w.-]+-[\w-]{8}\.(?:m?js|css|wasm|woff2)(?:\.map)?$/.test(urlPath);
+  let file;
   try {
-    const info = await stat(filePath);
-    if (info.isDirectory()) filePath = join(filePath, "index.html");
-  } catch {
-    filePath = join(DIST, "index.html"); // SPA fallback
-  }
-
-  try {
-    const body = await readFile(filePath);
+    try {
+      file = await open(filePath);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+      if (hashed) file = await open(join(DIST + ".old", urlPath));
+      else if (!extname(urlPath) && !/^\/(assets|fonts)\//.test(urlPath)) {
+        file = await open(join(DIST, "index.html"));
+      } else throw err;
+    }
+    const info = await file.stat();
+    if (!info.isFile()) return res.writeHead(404).end();
     res.writeHead(200, {
-      "content-type": MIME[extname(filePath)] ?? "application/octet-stream",
-      // Vite content-hashes everything under /assets; index.html must revalidate
-      // so a deploy's new hashes are picked up immediately.
-      "cache-control": filePath.endsWith("index.html")
-        ? "no-cache"
-        : "public, max-age=31536000, immutable",
+      "content-type": MIME[extname(filePath)] ?? (extname(urlPath) ? "application/octet-stream" : MIME[".html"]),
+      "content-length": info.size,
+      "cache-control": hashed ? "public, max-age=31536000, immutable" : "no-cache",
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
       "referrer-policy": "no-referrer",
       "content-security-policy": CSP,
     });
-    res.end(req.method === "HEAD" ? undefined : body);
+    if (req.method === "HEAD") res.end();
+    else await pipeline(file.createReadStream(), res);
   } catch {
-    res.writeHead(404, { "content-type": "text/plain" });
-    res.end("not found — run `npm run build` first");
+    if (!res.headersSent) res.writeHead(404, { "cache-control": "no-store" }).end("not found");
+    else res.destroy();
+  } finally {
+    await file?.close().catch(() => {});
   }
 }
 
 // ── wire-up ──────────────────────────────────────────────────────────────────
+let draining = false;
 const server = createServer(serveStatic);
 const wss = new WebSocketServer({
   server,
   path: WS_PATH,
+  autoPong: false, // account for control frames before replying
+  verifyClient({ req }, done) {
+    const status = draining ? 503 : admit(req, wss.clients.size);
+    done(status === 0, status);
+  },
   // Signaling frames carry only SDP/ICE blobs; 256 KiB is generous headroom.
   // ws drops the socket on any larger frame, capping per-message memory.
   maxPayload: 256 * 1024,
@@ -276,13 +319,26 @@ server.on("error", (err) => {
   process.exit(1);
 });
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
+  ws.source = req.source;
+  ws.source.open += 1;
+  const frames = budget(512, 10_000);
   ws.isAlive = true;
   ws.connectedAt = Date.now();
-  ws.on("pong", () => {
-    ws.isAlive = true;
+  function accept(raw) {
+    if (draining || ws.readyState !== ws.OPEN) return false;
+    if (frames() && ws.source.frames() && ws.source.bytes(raw.length)) return true;
+    ws.terminate();
+    return false;
+  }
+  ws.on("ping", (raw) => {
+    if (accept(raw)) writeFrame(ws, raw, "pong");
+  });
+  ws.on("pong", (raw) => {
+    if (accept(raw)) ws.isAlive = true;
   });
   ws.on("message", (raw) => {
+    if (!accept(raw)) return;
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -291,7 +347,11 @@ wss.on("connection", (ws) => {
     }
     if (msg && typeof msg === "object") handleMessage(ws, msg);
   });
-  ws.on("close", () => handleClose(ws));
+  ws.on("close", () => {
+    ws.source.open -= 1;
+    ws.source.last = Date.now();
+    if (!draining) handleClose(ws);
+  });
   ws.on("error", () => {
     /* close handler does the cleanup */
   });
@@ -301,6 +361,7 @@ const ROLE_GRACE_MS = intCap(process.env.WORMDRIVE_ROLE_GRACE_MS, 30_000);
 const HEARTBEAT_MS = intCap(process.env.WORMDRIVE_HEARTBEAT_MS, 30_000);
 const heartbeat = setInterval(() => {
   const now = Date.now();
+  reapSources(now);
   for (const ws of wss.clients) {
     // Reap sockets that connected but never created/joined a room.
     if (!ws.role && now - ws.connectedAt > ROLE_GRACE_MS) {
@@ -312,12 +373,29 @@ const heartbeat = setInterval(() => {
       continue;
     }
     ws.isAlive = false;
-    ws.ping();
+    writeFrame(ws, "", "ping");
   }
 }, HEARTBEAT_MS);
 wss.on("close", () => clearInterval(heartbeat));
 
-server.listen(PORT, () => {
+// A relay restart is not a user-initiated share destruction. Established data
+// channels stay up and hosts can replay create when the service returns.
+function shutdown() {
+  if (draining) return;
+  draining = true;
+  clearInterval(heartbeat);
+  server.close();
+  wss.close();
+  for (const ws of wss.clients) ws.close(1012, "service restart");
+  setTimeout(() => {
+    for (const ws of wss.clients) ws.terminate();
+    server.closeAllConnections();
+  }, 1500).unref();
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+server.listen(PORT, process.env.WORMDRIVE_BIND, () => {
   console.log(
     `[wormdrive] signaling + static on http://localhost:${PORT}  (ws at ${WS_PATH})`
   );

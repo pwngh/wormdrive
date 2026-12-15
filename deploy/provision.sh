@@ -119,6 +119,9 @@ User=wormdrive
 WorkingDirectory=$APP_DIR
 Environment=PORT=$PORT
 Environment=NODE_ENV=production
+Environment=WORMDRIVE_BIND=127.0.0.1
+Environment=WORMDRIVE_ORIGIN=https://$DOMAIN
+Environment=WORMDRIVE_TRUST_PROXY=1
 Environment=NODE_OPTIONS=--max-old-space-size=256
 ExecStart=/usr/bin/node server/signaling.mjs
 Restart=always
