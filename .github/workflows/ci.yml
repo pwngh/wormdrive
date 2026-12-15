@@ -34,19 +34,22 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      # The committed lockfile only carries the host OS's optional binaries (rollup/esbuild),
-      # and npm mishandles that cross-platform (npm/cli#4828) — differently across npm
-      # versions. Delete the lockfile so npm resolves each runner's own platform binaries
-      # fresh from package.json (the workaround the error itself recommends): immune to npm
-      # version, OS, and whichever machine last wrote the lock.
-      - run: rm -f package-lock.json
-        shell: bash
-      - run: npm install
+      # Keep the same package versions and integrity checks as the release build.
+      - run: npm ci
       # typecheck + lint + unit tests + signaling smoke (spawns a real relay).
       - run: npm run check
       # build the frontend, then exercise the static server's headers/CSP/traversal.
       - run: npm run build
       - run: npm run test:headers
+      - name: Verify the self-hosted webfonts
+        run: node scripts/check-fonts.mjs
+      - name: Check the production-only Linux install
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --omit=dev --omit=optional --no-audit --no-fund
+          npm ls --omit=dev --omit=optional
+          npm test
+          npm run test:headers
 
   # The two-tab WebRTC e2e needs a real browser, so it runs in its own job with
   # Chrome installed. Proves connection, transfer, permission gating, destruct,
@@ -64,9 +67,7 @@ jobs:
         id: chrome
         with:
           chrome-version: stable
-      - run: rm -f package-lock.json   # drop the host-only lockfile — see `check` note (npm/cli#4828)
-        shell: bash
-      - run: npm install
+      - run: npm ci
       - run: npm run build
       - run: npm run test:e2e
         env:

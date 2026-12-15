@@ -18,6 +18,7 @@
 // Opt-in: needs a built dist/ and an installed Chrome/Chromium; NOT part of
 // `npm run check`. Run:  npm run build && npm run test:e2e
 // Chrome is auto-detected; override with CHROME_PATH=/path/to/chrome.
+import puppeteer from "puppeteer-core";
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,16 +47,8 @@ const CHROME = [
   process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"),
 ].filter(Boolean).find((p) => existsSync(p));
 if (!CHROME) {
-  console.log("SKIP smoke-e2e: no Chrome/Chromium found — set CHROME_PATH. This harness needs a real browser.");
-  process.exit(0);
-}
-
-let puppeteer;
-try {
-  puppeteer = (await import("puppeteer-core")).default;
-} catch {
-  console.log("SKIP smoke-e2e: puppeteer-core not installed (npm i -D puppeteer-core).");
-  process.exit(0);
+  console.error("smoke-e2e: Chrome or Chromium is required. Set CHROME_PATH to its executable.");
+  process.exit(1);
 }
 
 const PORT = process.env.E2E_PORT || "8802";
@@ -468,7 +461,12 @@ try {
   const victim = await browser.newPage();
   await victim.goto(`${ORIGIN}/#r=${evilShare}&t=${evilToken}`, { waitUntil: "domcontentloaded" });
   try {
-    await victim.waitForFunction(hasRow, { timeout: 20000 }, "f.txt");
+    // Idle prefetch can detect the mismatch and remove the row between
+    // animation frames. The assertions below cover both event orders.
+    await victim.waitForFunction(() =>
+      document.body.textContent.includes("Disconnected: file-head disagrees") ||
+      [...document.querySelectorAll(".filerow .path")].some((n) => n.textContent.includes("f.txt")),
+    { timeout: 20000 });
   } catch (e) {
     const st = await evil.evaluate(() => window.__tamper).catch(() => null);
     throw new Error(`tamper: victim never got the manifest row — connection/grant failed. evil=${JSON.stringify(st)}`, { cause: e });
@@ -481,8 +479,11 @@ try {
   // 20s in headless CI even though the receiver already cut it off (channelClosed/connState
   // do flip there, just too late to wait on).
   try {
-    await evil.waitForFunction(() => window.__tamper.sentBadHead, { timeout: 20000 });
-    await victim.waitForFunction(() => document.body.textContent.includes("Disconnected"), { timeout: 20000 });
+    await evil.waitForFunction(() => window.__tamper.sentBadHead, { timeout: 20000, polling: 100 });
+    await victim.waitForFunction(
+      () => document.body.textContent.includes("Disconnected: file-head disagrees"),
+      { timeout: 20000 },
+    );
   } catch (e) {
     const st = await evil.evaluate(() => window.__tamper).catch(() => null);
     throw new Error(`tamper: receiver did not disconnect after the lie. evil=${JSON.stringify(st)}`, { cause: e });
@@ -496,7 +497,7 @@ try {
   console.log(`all e2e smoke tests passed (${passed} checks)`);
   process.exit(0);
 } catch (err) {
-  console.error(`FAIL: ${err.message}`);
+  console.error(`FAIL: ${err.stack ?? err.message}`);
   await browser.close().catch(() => {});
   cleanup();
   process.exit(1);
