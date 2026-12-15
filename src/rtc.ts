@@ -190,7 +190,7 @@ export function answerPeer(signal: Signal, hostId: string): Peer {
 }
 
 /**
- * Send respecting the channel's buffer; resolves when the frame is queued.
+ * Wait for the transport buffer before the sender's final access check.
  *
  * Without this gate a fast producer floods 'dc.send' faster than the network
  * drains it, ballooning the send buffer and (in some browsers) tearing the
@@ -199,10 +199,7 @@ export function answerPeer(signal: Signal, hostId: string): Peer {
  * into a flow-control valve. The post-wait 'readyState' recheck guards against
  * the channel closing while we were parked.
  */
-export async function sendWithBackpressure(
-  dc: RTCDataChannel,
-  payload: ArrayBuffer,
-): Promise<void> {
+export async function waitForWritable(dc: RTCDataChannel): Promise<void> {
   if (dc.readyState !== "open") throw new Error("channel closed");
   if (dc.bufferedAmount > BUFFER_HIGH) {
     await new Promise<void>((resolve, reject) => {
@@ -225,5 +222,4 @@ export async function sendWithBackpressure(
     });
   }
   if (dc.readyState !== "open") throw new Error("channel closed");
-  dc.send(payload);
 }

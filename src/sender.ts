@@ -34,13 +34,15 @@ import {
   type ReceiverToSender,
   type SenderToReceiver,
 } from "./protocol";
-import { offerPeer, sendWithBackpressure, type Peer } from "./rtc";
+import { offerPeer, waitForWritable, type Peer } from "./rtc";
 import { Signal } from "./signaling";
 
 // Per-transfer credit state, live only while serving a file (see the flow-control
 // note in protocol.ts). `id` ties acks to the active transfer; fields are inline.
 interface Flow {
   id: number;
+  sent: number;
+  cancelled?: boolean;
   acked: number; // bytes the receiver reports having consumed for the active transfer
   waiter: (() => void) | null; // wakes serveFile when a fresh ack may free credit
 }
@@ -560,7 +562,9 @@ export function mountSender(root: HTMLElement): void {
     if (!ctx.level) return; // everything below requires a granted level
 
     if (msg.t === "get") {
-      if (typeof msg.path !== "string" || msg.path.length > 4096) return;
+      if (!Number.isSafeInteger(msg.id) || msg.id < 1 ||
+          (msg.intent !== "preview" && msg.intent !== "download") ||
+          typeof msg.path !== "string" || msg.path.length > 1024) return;
       const file = staged.get(msg.path);
       if (!file || (msg.rev !== undefined && msg.rev !== revisions.get(msg.path))) {
         sendCtl(ctx, { t: "file-err", id: msg.id, reason: "Gone — that file was destroyed." });
@@ -584,12 +588,20 @@ export function mountSender(root: HTMLElement): void {
       return;
     }
 
+    if (msg.t === "cancel") {
+      if (ctx.flow && ctx.flow.id === msg.id) {
+        ctx.flow.cancelled = true;
+        ctx.flow.waiter?.();
+      }
+      return;
+    }
+
     if (msg.t === "ack") {
       // Credit from the receiver: advance the active transfer's acked count and
       // wake serveFile if it was parked waiting for room. Ignore stale acks (a
       // different/finished transfer) and any that don't move the count forward.
       const flow = ctx.flow;
-      if (flow && msg.id === flow.id && typeof msg.bytes === "number" && Number.isFinite(msg.bytes) && msg.bytes > flow.acked) {
+      if (flow && msg.id === flow.id && Number.isSafeInteger(msg.bytes) && msg.bytes > flow.acked && msg.bytes <= flow.sent) {
         flow.acked = msg.bytes;
         flow.waiter?.();
       }
@@ -607,7 +619,7 @@ export function mountSender(root: HTMLElement): void {
     if (!dc || dc.readyState !== "open") return;
     sendCtl(ctx, { t: "file-head", id, path, size: file.size, mime: file.type || "application/octet-stream" });
     // Credit state for this transfer, enforced only if the receiver asked for it.
-    const flow: Flow | null = ctx.flowControl ? { id, acked: 0, waiter: null } : null;
+    const flow: Flow | null = ctx.flowControl ? { id, sent: 0, acked: 0, waiter: null } : null;
     ctx.flow = flow;
     try {
       let sent = 0;
@@ -621,17 +633,27 @@ export function mountSender(root: HTMLElement): void {
           return;
         }
         // Stay within a window of the bytes the receiver has actually consumed.
-        // sendWithBackpressure only watches the transport buffer, which empties as
+        // waitForWritable only watches the transport buffer, which empties as
         // soon as bytes reach the far tab — not when they reach its disk — so this
         // is the only thing that throttles a sender racing a slow receiver disk.
         if (flow) await awaitCredit(dc, flow, sent);
+        if (flow?.cancelled) {
+          sendCtl(ctx, { t: "file-err", id, reason: "Save cancelled." });
+          return;
+        }
         const chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
-        await sendWithBackpressure(dc, chunk);
+        await waitForWritable(dc);
+        if (flow?.cancelled || staged.get(path) !== file || !ctx.level || (destructAt > 0 && Date.now() >= destructAt)) {
+          sendCtl(ctx, { t: "file-err", id, reason: "This file is no longer shared." });
+          return;
+        }
+        dc.send(chunk);
         sent += chunk.byteLength;
+        if (flow) flow.sent = sent;
       }
       sendCtl(ctx, { t: "file-eof", id });
     } catch {
-      // Reached when the channel died (sendWithBackpressure / awaitCredit saw a
+      // Reached when the channel died (waitForWritable / awaitCredit saw a
       // close or error) or the receiver stalled past FLOW_STALL_MS. A stall does
       // NOT close the channel, so the receiver's onclose never fires and it would
       // wait forever on a transfer that never ends — tell it to fail and drain.
@@ -667,7 +689,7 @@ export function mountSender(root: HTMLElement): void {
         dc.removeEventListener("error", onClose);
       };
       flow.waiter = () => {
-        if (!creditExhausted(sent, Math.min(flow.acked, sent))) {
+        if (flow.cancelled || !creditExhausted(sent, Math.min(flow.acked, sent))) {
           cleanup();
           resolve();
         }
