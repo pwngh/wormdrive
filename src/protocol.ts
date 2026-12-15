@@ -109,6 +109,8 @@ export interface FileEntry {
   path: string;
   size: number;
   kind: FileKind;
+  /** Session-local file version. Absent on older senders. */
+  rev?: number;
 }
 
 /** Kinds with an inline viewer — everything except "other". */
@@ -127,10 +129,12 @@ const KNOWN_KINDS: ReadonlySet<string> = new Set(FILE_KINDS);
 export function sanitizeManifest(value: unknown): FileEntry[] | null {
   if (!Array.isArray(value) || value.length > MAX_MANIFEST_ENTRIES) return null;
   const out: FileEntry[] = [];
+  const paths = new Set<string>();
   for (const entry of value as FileEntry[]) {
     if (
       typeof entry?.path !== "string" ||
       entry.path.length === 0 ||
+      paths.has(entry.path) ||
       entry.path.length > MAX_PATH_LENGTH ||
       // Reject empty segments (leading/trailing/double slash) and "..".
       entry.path.split("/").some((seg) => seg === "" || seg === "..") ||
@@ -141,13 +145,17 @@ export function sanitizeManifest(value: unknown): FileEntry[] | null {
       entry.path.includes("\\") ||
       // eslint-disable-next-line no-control-regex
       /[\x00-\x1f\x7f]/.test(entry.path) ||
-      !Number.isFinite(entry.size) ||
+      !Number.isSafeInteger(entry.size) ||
+      (entry.rev !== undefined && (!Number.isSafeInteger(entry.rev) || entry.rev < 1)) ||
       entry.size < 0 ||
       !KNOWN_KINDS.has(entry.kind)
     ) {
       return null;
     }
-    out.push({ path: entry.path, size: entry.size, kind: entry.kind });
+    paths.add(entry.path);
+    const clean: FileEntry = { path: entry.path, size: entry.size, kind: entry.kind };
+    if (entry.rev !== undefined) clean.rev = entry.rev;
+    out.push(clean);
   }
   return out;
 }
@@ -231,18 +239,90 @@ export type ReceiverToSender =
   // `flow` advertises that this receiver speaks the ack-based flow control below.
   // An older receiver omits it; the sender then streams without the credit gate
   // (its old behavior), so the two stay compatible across a deploy.
-  | { t: "hello"; token: string; flow?: boolean }
-  | { t: "get"; id: number; path: string; intent: "preview" | "download" }
+  | { t: "hello"; token: string; flow?: boolean; pages?: boolean }
+  | { t: "get"; id: number; path: string; rev?: number; intent: "preview" | "download" }
   // Cumulative bytes the receiver has consumed (written/buffered) for transfer
   // `id` — the sender's credit signal. See creditExhausted / FLOW_WINDOW.
   | { t: "ack"; id: number; bytes: number }
   | { t: "destroy" };
 
 export type SenderToReceiver =
-  | { t: "grant"; level: Level; name: string; manifest: FileEntry[] }
+  | { t: "grant"; level: Level; name: string; manifest: FileEntry[]; offset?: number }
   | { t: "deny"; reason: string }
-  | { t: "manifest"; manifest: FileEntry[] }
+  | { t: "manifest"; manifest: FileEntry[]; offset?: number }
+  | { t: "manifest-part"; offset: number; entries: FileEntry[] }
   | { t: "file-head"; id: number; path: string; size: number; mime: string }
   | { t: "file-eof"; id: number }
   | { t: "file-err"; id: number; reason: string }
   | { t: "destroyed" };
+
+// An ordered channel lets a grant or manifest commit its preceding pages
+// atomically. Old receivers get exactly one legacy frame, or a readable denial.
+export const SNAPSHOT_LIMIT = 4 * 1024 * 1024;
+export const PAGE_LIMIT = 48 * 1024;
+const utf8 = new TextEncoder();
+type Snapshot = Extract<SenderToReceiver, { t: "grant" | "manifest" }>;
+
+// Count UTF-8 bytes, reserving one separator per entry across pages.
+export function entryBytes(entry: FileEntry): number {
+  return utf8.encode(JSON.stringify(entry)).length + 1;
+}
+
+export function snapshotFrames(msg: Snapshot, pages: boolean, maxMessageSize: number): string[] | null {
+  const limit = Math.min(maxMessageSize || 65536, pages ? PAGE_LIMIT : 1024 * 1024);
+  const frames: string[] = [];
+  let entries: FileEntry[] = [];
+  let offset = 0;
+  let total = 0;
+  let used = 0;
+  // Reserve space for envelope fields including the escaped 80-character name.
+  const reserve = utf8.encode(JSON.stringify({ ...msg, manifest: [] })).length + 64;
+  if (reserve > limit || msg.manifest.length > MAX_MANIFEST_ENTRIES) return null;
+  for (const entry of msg.manifest) {
+    const row = pages ? entry : { path: entry.path, kind: entry.kind, size: entry.size };
+    const size = entryBytes(row);
+    total += size;
+    if (size + reserve > limit || total > SNAPSHOT_LIMIT) return null;
+    if (used + size + reserve > limit) {
+      if (!pages) return null;
+      frames.push(JSON.stringify({ t: "manifest-part", offset, entries }));
+      offset += entries.length;
+      entries = [];
+      used = 0;
+    }
+    entries.push(row);
+    used += size;
+  }
+  frames.push(JSON.stringify({ ...msg, manifest: entries, offset: offset || undefined }));
+  return frames;
+}
+
+export class SnapshotBuffer {
+  private entries: FileEntry[] = [];
+  private bytes = 0;
+
+  append(offset: number, value: unknown): boolean {
+    if (offset !== this.entries.length || !Array.isArray(value) || value.length === 0 ||
+        value.length + offset > MAX_MANIFEST_ENTRIES) return false;
+    const page = sanitizeManifest(value);
+    if (!page) return false;
+    for (const entry of page) this.bytes += entryBytes(entry);
+    if (this.bytes > SNAPSHOT_LIMIT) return false;
+    this.entries.push(...page);
+    return true;
+  }
+
+  finish(value: unknown, offset = 0): FileEntry[] | null {
+    if (offset !== this.entries.length) return null;
+    if (!Array.isArray(value) || value.length + this.entries.length > MAX_MANIFEST_ENTRIES) return null;
+    // Revalidate across page boundaries before measuring decoded data. Never
+    // stringify untrusted extra fields, which can be arbitrarily nested.
+    const result = sanitizeManifest([...this.entries, ...value]);
+    if (!result) return null;
+    for (let i = offset; i < result.length; i++) this.bytes += entryBytes(result[i]!);
+    if (this.bytes > SNAPSHOT_LIMIT) return null;
+    this.entries = [];
+    this.bytes = 0;
+    return result;
+  }
+}
