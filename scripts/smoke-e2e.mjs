@@ -450,6 +450,52 @@ try {
   const witness = await browser.newPage();
   await witness.goto(links.download, { waitUntil: "domcontentloaded" });
   await witness.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+
+  // Rotate only Manager while a Downloader and a Manager are both connected.
+  // Avoid including a capability in a navigation failure or assertion message.
+  const visitManager = async (link) => {
+    const tab = await browser.newPage();
+    try {
+      await tab.goto(link, { waitUntil: "domcontentloaded" });
+    } catch {
+      throw new Error("manager navigation failed");
+    }
+    return tab;
+  };
+  const previous = await visitManager(links.manage);
+  await previous.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+  await sender.bringToFront();
+  await sender.evaluate(() => {
+    Object.defineProperty(navigator, "share", {
+      configurable: true,
+      value: async ({ url }) => { window.sharedLink = url; },
+    });
+    window.copiedLink = null;
+  });
+  // Manager is the last tier chosen by copyLink above.
+  await sender.click(".show-qr");
+  await sender.waitForFunction(() => document.querySelector("dialog.handoff[open] img")?.naturalWidth > 0);
+  await sender.click("dialog.handoff .native-share");
+  if (await sender.evaluate(() => window.sharedLink) !== links.manage) throw new Error("wrong Web Share URL");
+  ok("Web Share received the selected Manager link");
+  await sender.click("dialog.handoff .rotate-link");
+  await sender.click(".confirm-action button:last-child");
+  await sender.waitForSelector("dialog[open]", { hidden: true });
+  await sender.click(".copy-link:enabled");
+  await sender.waitForFunction(() => Boolean(window.copiedLink));
+  const replacement = await sender.evaluate(() => window.copiedLink);
+  if (replacement === links.manage || !replacement.startsWith(ORIGIN + "/#r=") ||
+      await copyLink(sender, "view") !== links.view || await copyLink(sender, "download") !== links.download)
+    throw new Error("rotation did not replace only the Manager link");
+  await previous.bringToFront();
+  await previous.waitForSelector('body[data-page="lost"]', { timeout: 20000 });
+  await previous.close();
+  const denied = await visitManager(links.manage);
+  await denied.waitForFunction(() => document.body.innerText.includes("Bad or revoked link."), { timeout: 20000 });
+  if (await denied.$(".filerow")) throw new Error("revoked link still exposed files");
+  await denied.close();
+  ok("rotation disconnected the existing Manager and rejected the old link in a fresh tab");
+
   // Adding a folder must not rename an already published share for future visitors.
   await sender.evaluate(() => {
     const input = document.querySelector("input[webkitdirectory]");
@@ -461,9 +507,10 @@ try {
     input.dispatchEvent(new Event("change"));
   });
   await witness.waitForFunction(hasRow, { timeout: 10000 }, "Extra");
-  const manager = await browser.newPage();
-  await manager.goto(links.manage, { waitUntil: "domcontentloaded" });
+  ok("the existing Downloader received a folder update after Manager rotation");
+  const manager = await visitManager(replacement);
   await manager.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
+  ok("the replacement Manager link opened the live share");
   for (const visitor of [witness, manager]) {
     if (await visitor.$eval(".share-title", (h) => h.textContent) !== "Shared files") {
       throw new Error("a live folder addition changed the published share name");
