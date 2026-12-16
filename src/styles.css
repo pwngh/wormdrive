@@ -568,9 +568,13 @@ body:has(dialog[open]) { overflow: hidden; }
 .staged-pages { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 10px; }
 .staged-pages .mono { font-size: 13px; }
 .staged-pages button { color: var(--cool); font-size: 14px; }
-.peerrow { display: flex; justify-content: space-between; margin-top: 16px; }
-.peers p, .status-detail { font-size: 16px; }
-.status-detail { margin-top: 26px; }
+.peerrow + .peerrow { margin-top: 30px; }
+.peer-title { display: flex; align-items: center; justify-content: space-between; font-size: 19px; }
+.disconnect { color: var(--warm); }
+.connection dl { margin-top: 14px; font-size: 16px; gap: 11px 16px; }
+.connection .activity { margin-top: 8px; color: var(--cool); font-size: 16px; }
+.activity span { display: block; color: var(--text); margin-bottom: 4px; }
+.connection .status-detail { margin-top: 14px; font-size: 15px; }
 main > .notice {
   position: fixed;
   bottom: max(14px, env(safe-area-inset-bottom));

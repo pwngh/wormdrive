@@ -45,6 +45,7 @@ import {
   type SenderToReceiver,
 } from "./protocol";
 import { answerPeer } from "./rtc";
+import { connectionButton, peerReport, showConnection } from "./connection";
 import { closeMenu, sessionActions } from "./shell";
 import { Signal } from "./signaling";
 import { renderPreview } from "./viewers";
@@ -380,7 +381,8 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         heading.className = "title";
         title.textContent = title.title = msg.name.slice(0, 200) || "Shared files";
         recovery.hidden = true;
-        const options: HTMLElement[] = [sortNameBtn, sortSizeBtn];
+        const report = peerReport("Sender", msg.level, peer.pc);
+        const options: HTMLElement[] = [sortNameBtn, sortSizeBtn, connectionButton(() => showConnection(() => [report]))];
         if (levelAllows(msg.level, "destroy")) {
           const destroyButton = confirmAction("Destroy share", "End access for everyone?", () => {
             if (ended || dc?.readyState !== "open") return;
@@ -583,7 +585,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       reject: item.reject,
     };
     const rev = entry.rev;
-    dc.send(JSON.stringify({ t: "get", id, path: item.path, rev, intent: item.intent }));
+    dc.send(JSON.stringify({ t: "get", id, path: item.path, rev, intent: item.intent, prefetch: item.priority === "idle" }));
     armXferTimer();
   }
 

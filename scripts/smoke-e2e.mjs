@@ -344,6 +344,20 @@ try {
   const streamed = await bigRecv.evaluate(() => window.__big.bytes);
   if (streamed !== BIG) throw new Error(`flow control: streamed ${streamed} of ${BIG} bytes`);
   ok("a file larger than the flow-control window streamed to a slow sink without stalling");
+  await bigSender.bringToFront();
+  await bigSender.click(".meter");
+  await bigSender.waitForSelector("dialog.connection .peerrow");
+  const traffic = await bigSender.evaluate(() => Object.fromEntries(
+    [...document.querySelectorAll(".peerrow dt")].map((key) => [key.textContent, key.nextElementSibling.textContent]),
+  ));
+  if (traffic["File data"] !== "9.0 MB" || traffic.Prefetch !== "0 B" || !parseFloat(traffic["Control data"]))
+    throw new Error("file and control byte counters disagreed with the transfer");
+  ok("Connection separated payload and control bytes");
+  await bigSender.click(".disconnect");
+  await bigRecv.bringToFront();
+  await bigRecv.waitForSelector('body[data-page="lost"]', { timeout: 20000 });
+  if (!(await bigSender.$(".copy-link"))) throw new Error("disconnect ended the share");
+  ok("disconnect closed the selected receiver and left the share open");
   await bigRecv.close();
   await bigSender.close();
 
@@ -601,7 +615,13 @@ try {
   if (await demo.evaluate(hasRow, "secret.bin") || (await sampleDrive.$$(".filerow")).length !== 4)
     throw new Error("sample included non-sample files");
   ok("blocked popup offered a real sample containing only the four generated files");
+  await demo.bringToFront();
+  await demo.click(".meter");
+  await demo.waitForSelector("dialog.connection .disconnect");
+  await demo.focus(".disconnect");
   await sampleDrive.close();
+  await demo.waitForSelector("dialog.connection[open] .dialog-head button:focus", { timeout: 20000 });
+  ok("a departing peer returned focus to Close in Connection");
   await demo.close();
 
   await browser.close();
