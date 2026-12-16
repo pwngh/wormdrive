@@ -4,7 +4,7 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
@@ -93,12 +93,9 @@ const COUNTDOWN_TICK_MS = 1000; // self-destruct countdown refresh cadence
  * file bytes over WebRTC data channels, and destroying everything on demand or
  * on self-destruct.
  *
- * Everything lives inside this closure on purpose. The share's secrets — the
- * three tokens and the staged File handles — never leave the sender tab, so
- * there is no module-level state to leak across tabs or to accidentally persist;
- * a teardown that drops the closure's references is a complete wipe. Permission
- * and destruction are enforced here (not at the relay), because the relay only
- * forwards opaque signaling and never sees a token or a file.
+ * This tab holds the staged File handles and enforces permissions. Each
+ * permission link includes one token. Ending the share revokes access here.
+ * Recipients can retain copies of any data they have already received.
  */
 export function mountSender(root: HTMLElement): void {
   // ----- state -------------------------------------------------------------

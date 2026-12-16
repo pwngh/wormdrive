@@ -4,21 +4,20 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
 
 // Wire protocol: constants and message shapes shared by sender, receiver,
-// and (informally) the signaling relay. The signaling server never inspects
-// payloads beyond routing fields, and never sees tokens or file bytes.
+// and the signaling relay. The app sends permission tokens and file bytes
+// over the WebRTC data channel.
 
 /** Relay WebSocket path. Shared so the client connects exactly where the
  *  signaling server listens — a mismatch fails silently as a 404 upgrade. */
 export const WS_PATH = "/ws";
 
-/** Data-channel chunk size. 64 KiB is safely under every browser's
- *  SCTP message limit and keeps progress granular. */
+/** Maximum binary payload per file chunk. */
 export const CHUNK_SIZE = 64 * 1024;
 
 /** Backpressure: pause sending above HIGH, resume below LOW. */

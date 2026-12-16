@@ -50,6 +50,17 @@ jobs:
           npm ls --omit=dev --omit=optional
           npm test
           npm run test:headers
+      - name: Check the non-root image against the built frontend
+        if: runner.os == 'Linux' && matrix.node == 22
+        run: |
+          docker build -t wormdrive-ci .
+          docker run --rm --detach --name wormdrive-ci -p 127.0.0.1:8787:8787 wormdrive-ci
+          trap 'docker stop wormdrive-ci' EXIT
+          test "$(docker exec wormdrive-ci id -u)" -gt 0
+          docker exec wormdrive-ci cat LICENSE | cmp - LICENSE
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8787/healthz | grep -x ok
+          curl -fsS http://127.0.0.1:8787/ | cmp - dist/index.html
+          curl -fsS http://127.0.0.1:8787/og.png | cmp - dist/og.png
 
   # The two-tab WebRTC e2e needs a real browser, so it runs in its own job with
   # Chrome installed. Proves connection, transfer, permission gating, destruct,

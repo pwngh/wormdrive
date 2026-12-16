@@ -17,8 +17,8 @@ help:
 	@printf '  build      typecheck + bundle frontend to dist/ (local)\n'
 	@printf '  check      typecheck + signaling protocol smoke tests (local)\n'
 	@printf '  provision  bootstrap a fresh Debian/Ubuntu VPS (run once)\n'
-	@printf '  deploy     build, sync, atomically swap dist, restart, healthcheck\n'
-	@printf '  rollback   swap the previous dist/ back in and restart\n'
+	@printf '  deploy     build, sync, rotate dist, restart, healthcheck\n'
+	@printf '  rollback   restore only the previous dist/ and restart\n'
 	@printf '  status     remote service status + health endpoint\n'
 	@printf '  logs       last 100 journal lines from the service\n'
 	@printf '  clean      remove local dist/\n'
@@ -45,7 +45,7 @@ provision:
 
 # The 1-core box never builds and never sees devDependencies: artifacts
 # are produced here, synced to dist.staging, then swapped in with two
-# renames so the live tree is never half-updated. The displaced tree is
+# renames. The server updates in place before the swap. The previous dist is
 # kept as dist.old for `make rollback`.
 deploy: build
 	$(RSYNC) --delete dist/ $(HOST):$(APP_DIR)/dist.staging/
