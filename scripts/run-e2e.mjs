@@ -4,25 +4,18 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
 
-// Retry wrapper for the two-tab e2e. A real-browser WebRTC connection over
-// loopback intermittently (~5-10%) fails to establish in headless Chrome — that's
-// inherent ICE timing, not a logic bug: when it connects, every check passes
-// deterministically. So run the scenario in a FRESH process each time (its own
-// signaling server, browser, and port, so a wedged attempt can't poison the
-// next) up to three times; pass if any attempt passes.
+// Retry the entire scenario with a fresh signaling server, port and browser.
+// A successful exit means at least one full run passed.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const script = join(dirname(fileURLToPath(import.meta.url)), "smoke-e2e.mjs");
-// Three is enough: at a ~5-10% per-attempt ICE-timing failure rate, the odds of
-// all three independent attempts failing are negligible, so a green suite stays
-// reliable without masking a genuine logic bug (which would fail every attempt).
 const ATTEMPTS = 3;
 // Each retry runs on BASE_PORT + i rather than reusing one port, so a previous
 // attempt that wedged its signaling server or left a socket in TIME_WAIT can't

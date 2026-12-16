@@ -12,7 +12,7 @@
 // wormdrive signaling server
 // Relays WebRTC offers/answers/ICE between a share's host and its receivers,
 // and (in production) serves the built frontend from ../dist.
-// It never sees tokens or file bytes — those travel only over the data channel.
+// The app uses the data channel for permission tokens and file bytes.
 
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";

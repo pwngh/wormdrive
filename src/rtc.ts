@@ -4,7 +4,7 @@
  * Copyright (c) Preston Neal
  *
  * This source code is licensed under the MIT license found in the
- * LICENSE.md file in the root directory of this source tree.
+ * LICENSE file in the root directory of this source tree.
  *
  * @license MIT
  */
@@ -13,8 +13,8 @@
  * WebRTC plumbing: offer/answer wiring over the signaling relay, ICE
  * candidate queueing, and backpressure-aware sends on the data channel.
  *
- * The relay only ever carries SDP and ICE; the bulk transfer rides the
- * peer-to-peer data channel and never touches the server. This module is
+ * Signaling carries room events, SDP and ICE settings and candidates.
+ * File data uses a direct or TURN-relayed data channel. This module is
  * the only place that talks to 'RTCPeerConnection', so the sender/receiver
  * layers above stay free of browser RTC quirks (perfect-negotiation timing,
  * candidates arriving before the description, buffer backpressure).

@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Peer-to-peer file shares that vanish. Wormhole-style transfer with a Drive-style browser.",
+  "description": "Peer-to-peer file sharing from a browser tab.",
   "author": "Preston Neal",
   "license": "MIT",
   "repository": "git+https://github.com/pwngh/wormdrive.git",
@@ -13,7 +13,7 @@
     "webrtc",
     "peer-to-peer",
     "file-transfer",
-    "end-to-end-encrypted",
+    "dtls",
     "ephemeral",
     "data-channel"
   ],
