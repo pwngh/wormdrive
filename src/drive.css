@@ -11,7 +11,10 @@ body[data-page="drive"] .receiver-notice {
 .toolbar .actions:has(.download-all[hidden]) { display: none; }
 .toolbar .download-all { max-width: 100%; }
 .toolbar .download-all span { overflow: hidden; text-overflow: ellipsis; }
+.toolbar .filetable { margin-left: -8px; padding-left: 8px; }
 .toolbar .filerow {
+  margin-left: -8px;
+  padding-inline: 8px;
   flex: 1;
   min-width: 0;
   gap: 12px;
@@ -42,7 +45,6 @@ body[data-page="drive"] .receiver-notice {
   overflow: hidden;
 }
 .toolbar .crumbs button { color: var(--cool); }
-.toolbar .crumbs:not([hidden]) + .filetable { margin-top: 12px; }
 .toolbar .searchwrap input { font-size: 16px; }
 .toolbar .searchwrap input::-webkit-search-cancel-button { display: none; }
 .toolbar .searchwrap input:focus-visible { outline: 2px solid var(--cool); }
@@ -177,4 +179,35 @@ dialog.overlay:is([data-kind="sheet"], [data-kind="pdf"], [data-kind="doc"], [da
   .overlay .actions, .overlay .overlay-head { margin-block: 4px; }
   .overlay .actions .primary { min-height: 40px; }
   .overlay .overlay-head h3 { font-size: 22px; }
+}
+
+/* Live folder changes share the existing list column. */
+.toolbar .change-note {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  font-size: 15px;
+  color: var(--pale);
+}
+.change-summary { flex: 1 1 100px; }
+.toolbar .show-new { font-size: inherit; color: var(--cool); }
+.change-note .mini { margin-right: -10px; }
+.change-note:not([hidden]) ~ .filetable,
+.toolbar .crumbs:not([hidden]) ~ .filetable { margin-top: 12px; }
+.change-badge {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .055em;
+  text-transform: uppercase;
+  color: var(--warm);
+}
+.change-badge.new { color: #a3cdc3; }
+.toolbar .file button { min-height: 44px; }
+@media (max-width: 410px), (min-width: 500px) and (max-width: 960px) {
+  .toolbar .filerow { gap: 8px; }
+  .toolbar .file { gap: 8px; }
+}
+@media (max-width: 355px), (min-width: 500px) and (max-width: 670px) and (orientation: landscape) {
+  .toolbar .file:has(.change-badge) .size { display: none; }
 }
