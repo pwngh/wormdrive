@@ -17,7 +17,8 @@ import { connectionButton, peerReport, showConnection, Traffic } from "./connect
 import { confirmAction } from "./confirm";
 import { copyText, el, flash, fmtSize, randomId, safeEqual } from "./dom";
 import { warpBurst, isPaused } from "./fx/blackhole";
-import { icon } from "./icons";
+import { showHandoff } from "./handoff";
+import { icon, qrMark } from "./icons";
 import { closeMenu, iconButton, sessionActions, showSheet } from "./shell";
 import { classify, toManifest } from "./manifest";
 import {
@@ -579,6 +580,30 @@ export function mountSender(root: HTMLElement): void {
   function renderLinks(): void {
     const picker = el("button", { class: "choose-access", "aria-haspopup": "dialog" });
     const copy = el("button", { class: "primary copy-link" }, [icon("copy"), "Copy link"]);
+    const qr = el("button", { class: "quiet show-qr", "aria-haspopup": "dialog" }, [qrMark(), "QR code"]);
+    qr.onclick = () => {
+      if (!live || !tokens) return;
+      const level = access;
+      const url = linkFor(level);
+      showHandoff(level, url, () => {
+        if (!tokens || !live || url !== linkFor(level)) return;
+        // Replace the capability before closing peers. Pending handshakes
+        // are evaluated against the new token in handleMessage.
+        tokens[level] = randomId(16);
+        for (const ctx of peers.values()) {
+          if (ctx.level === level) disconnectPeer(ctx);
+        }
+        renderPeers();
+        renderLinks();
+        linksBox.querySelector<HTMLButtonElement>(".show-qr")?.focus();
+        const message = LEVEL_LABEL[level] + " link replaced.";
+        showNotice(message);
+        window.setTimeout(() => {
+          if (notice.textContent === message) notice.hidden = true;
+        }, 2800);
+      });
+    };
+    picker.classList.toggle("manager-scope", access === "manage");
     picker.append(permissions[access], icon("chev-d"));
     copy.setAttribute("aria-label", "Copy " + LEVEL_LABEL[access] + " link");
     picker.onclick = () => {
@@ -613,7 +638,7 @@ export function mountSender(root: HTMLElement): void {
     };
     linksBox.replaceChildren(
       el("div", { class: "permission" }, ["Anyone with the link ", picker]),
-      el("div", { class: "actions" }, [copy]),
+      el("div", { class: "actions" }, [copy, qr]),
     );
     if (sampleFallback) {
       linksBox.append(el("p", { class: "notice" }, [

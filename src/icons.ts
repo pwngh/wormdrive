@@ -115,3 +115,29 @@ const KIND_ICON: Record<FileKind | "dir", IconName> = {
 export function kindIcon(kind: FileKind | "dir"): SVGSVGElement {
   return icon(KIND_ICON[kind], `fic icon-${kind}`);
 }
+
+// A 20-unit grid keeps the finder squares and small modules on whole pixels.
+export function qrMark(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("width", "20");
+  svg.setAttribute("height", "20");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [x, y] of [[2, 2], [13, 2], [2, 13]] as const) {
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", String(y));
+    rect.setAttribute("width", "5");
+    rect.setAttribute("height", "5");
+    rect.setAttribute("rx", ".75");
+    rect.setAttribute("fill", "none");
+    rect.setAttribute("stroke", "currentColor");
+    rect.setAttribute("stroke-width", "2");
+    svg.append(rect);
+  }
+  const modules = document.createElementNS(SVG_NS, "path");
+  modules.setAttribute("d", "M12 12h3v3h-3zM17 12h2v4h-2zM12 17h4v2h-4zM17 17h2v2h-2z");
+  modules.setAttribute("fill", "currentColor");
+  svg.append(modules);
+  return svg;
+}

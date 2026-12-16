@@ -603,3 +603,24 @@ main.collapse { opacity: 0; }
 
 .share .notice { margin: 12px 0 0; font-size: 16px; }
 .sample-link { display: inline-flex; align-items: center; color: var(--cool); min-height: 44px; }
+
+/* Link handoff */
+.handoff .dialog-head { align-items: flex-start; gap: 20px; }
+.handoff h3 { min-width: 0; }
+.handoff .mini { flex: none; }
+.handoff .qr img { display: block; max-width: min(100%, 78svh); height: auto; border-radius: 13px; }
+.handoff small { margin-top: 18px; max-width: 340px; font-size: 16px; }
+.handoff small:empty { display: none; }
+.handoff .actions { margin-top: 14px; flex-wrap: wrap; gap: 6px 28px; }
+.handoff .native-share { color: var(--cool); }
+.manager-scope, .permissions [data-level="manage"] small { color: var(--warm); }
+@media (max-width: 789px) {
+  .handoff .qr img { margin-inline: auto; }
+  .handoff small { text-align: center; margin-inline: auto; }
+  .handoff .actions { justify-content: center; }
+}
+@media (max-width: 355px), (min-width: 500px) and (max-width: 590px) and (orientation: landscape) {
+  .share .actions { gap: 16px; }
+  .share .primary { padding-inline: 15px; }
+  .show-qr { gap: 7px; }
+}
