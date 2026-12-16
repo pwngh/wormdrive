@@ -1,0 +1,13 @@
+.transfer-status {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--pale);
+  font-size: 15px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.transfer-status:empty { display: none; }
+.toolbar > .transfer-status { margin-top: 10px; color: var(--cool); }
+.toolbar > .transfer-status:not(:empty) + .filetable { margin-top: 12px; }
+.overlay > .transfer-status { flex-shrink: 0; margin-bottom: 12px; }
+.overlay .progress:has(+ .transfer-status:not(:empty)) { margin-bottom: 6px; }

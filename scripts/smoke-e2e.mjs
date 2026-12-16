@@ -308,7 +308,11 @@ try {
   await bigRecv.goto(bigLink, { waitUntil: "domcontentloaded" });
   await bigRecv.waitForFunction(hasRow, { timeout: 20000 }, "big.bin");
   await bigRecv.evaluate(() => {
-    window.__big = { bytes: 0, closed: false };
+    window.__big = { bytes: 0, closed: false, measured: false };
+    const status = document.querySelector(".toolbar .transfer-status");
+    new MutationObserver(() => {
+      if (status.textContent.includes("/s") && status.textContent.includes("left")) window.__big.measured = true;
+    }).observe(status, { childList: true, subtree: true, characterData: true });
     let sinceLag = 0;
     window.showSaveFilePicker = () =>
       Promise.resolve({
@@ -323,7 +327,8 @@ try {
               sinceLag += chunk.byteLength;
               if (sinceLag < 1024 * 1024) return Promise.resolve();
               sinceLag = 0;
-              return new Promise((r) => setTimeout(r, 25));
+              // Make the first MiB take long enough to establish an ETA.
+              return new Promise((r) => setTimeout(r, window.__big.bytes === 1024 * 1024 ? 1050 : 25));
             },
             close: () => {
               window.__big.closed = true;
@@ -344,6 +349,8 @@ try {
   const streamed = await bigRecv.evaluate(() => window.__big.bytes);
   if (streamed !== BIG) throw new Error(`flow control: streamed ${streamed} of ${BIG} bytes`);
   ok("a file larger than the flow-control window streamed to a slow sink without stalling");
+  await bigRecv.waitForFunction(() => window.__big.measured && !document.querySelector(".toolbar .transfer-status").textContent);
+  ok("the receiver measured throughput and time remaining, then cleared progress");
   await bigSender.bringToFront();
   await bigSender.click(".meter");
   await bigSender.waitForSelector("dialog.connection .peerrow");
@@ -429,9 +436,12 @@ try {
   if (!await viewer.evaluate((text) => document.querySelector(".overlay-body")?.textContent.includes(text), TEXT)) {
     throw new Error("unrelated update interrupted the preview");
   }
+  await viewer.waitForSelector('.filerow[title="notes.txt"] .new');
   const revised = TEXT.replace("HELLO", "FRESH");
   await update([["hello.txt", revised]]);
   await viewer.waitForSelector(".overlay[hidden]");
+  await viewer.waitForSelector('.filerow[title="hello.txt"] .updated');
+  ok("a live addition and same-size replacement each received the right badge");
   await viewer.evaluate(clickRow, "hello.txt");
   await viewer.waitForFunction((text) => document.body.innerText.includes(text), { timeout: 10000 }, revised);
   ok("unrelated changes preserved the preview and equal-size replacement invalidated the cache");
@@ -496,6 +506,8 @@ try {
   await denied.close();
   ok("rotation disconnected the existing Manager and rejected the old link in a fresh tab");
 
+  await witness.bringToFront();
+  await witness.focus('.save-file[aria-label="Download hello.txt"]');
   // Adding a folder must not rename an already published share for future visitors.
   await sender.evaluate(() => {
     const input = document.querySelector("input[webkitdirectory]");
@@ -508,6 +520,21 @@ try {
   });
   await witness.waitForFunction(hasRow, { timeout: 10000 }, "Extra");
   ok("the existing Downloader received a folder update after Manager rotation");
+  if (!await witness.evaluate(() => document.activeElement?.getAttribute("aria-label") === "Download hello.txt")) {
+    throw new Error("live update lost focus on the download control");
+  }
+  // Exercise a click that doesn't focus the button first.
+  await witness.evaluate(() => document.querySelector(".show-new").click());
+  await witness.waitForSelector('.filerow[title="fresh.txt"]:focus .new');
+  await witness.keyboard.press("Space");
+  await witness.waitForSelector(".overlay[open]");
+  await witness.keyboard.press("Space");
+  await witness.waitForSelector('.filerow[title="fresh.txt"]:focus');
+  ok("Show new navigated to the live folder and Space opened and closed Quick Look");
+  await sender.evaluate(() => document.querySelector('.rowdel[title="Remove Extra/fresh.txt"]').click());
+  await witness.waitForFunction(() => document.querySelector(".change-summary")?.innerText.includes("1 removed"));
+  await witness.waitForFunction(hasRow, { timeout: 10000 }, "hello.txt");
+  ok("removing the last nested file returned Drive to the root and announced the removal");
   const manager = await visitManager(replacement);
   await manager.waitForFunction(hasRow, { timeout: 20000 }, "hello.txt");
   ok("the replacement Manager link opened the live share");

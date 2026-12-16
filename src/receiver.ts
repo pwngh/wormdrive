@@ -22,6 +22,8 @@
 
 import { confirmAction } from "./confirm";
 import { el, fmtSize } from "./dom";
+import { changesBetween, estimate } from "./drive";
+import "./download.css";
 import { warpBurst } from "./fx/blackhole";
 import { icon } from "./icons";
 import { basename, crumbs, listDir, type Row } from "./manifest";
@@ -194,11 +196,39 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   const search = el("div", { class: "find searchwrap", hidden: true }, [icon("search"), searchInput, closeSearch]);
   const crumbBar = el("nav", { class: "crumbs", "aria-label": "Breadcrumb" });
   const table = el("div", { class: "filetable" });
+  const changeText = el("span", { class: "change-summary", role: "status" });
+  const showNew = el("button", { class: "show-new" });
+  const dismiss = el("button", { class: "mini", "aria-label": "Dismiss changes" }, [icon("x")]);
+  const updates = el("div", { class: "change-note", hidden: true }, [changeText, showNew, dismiss]);
+  let badges = new Map<string, string>();
+  let targets: string[] = [];
+  let jump = 0;
+  showNew.onclick = () => {
+    const path = targets[jump];
+    if (!path) return;
+    jump = (jump + 1) % targets.length;
+    filterText = searchInput.value = "";
+    search.hidden = true;
+    summary.hidden = false;
+    cwd = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    selectedKey = "f:" + path;
+    // A pointer activation may leave focus on a previously selected row.
+    renderBrowser(false);
+    applySelection();
+  };
+  dismiss.onclick = () => {
+    updates.hidden = true;
+    badges.clear();
+    targets = [];
+    table.querySelectorAll(".change-badge").forEach((badge) => badge.remove());
+    (rowNodes[selected] ?? (search.hidden ? openSearch : searchInput)).focus();
+  };
   // Bulk download (download/manage links only): the whole current folder as a zip,
   // or a lone file directly. Revealed and labelled in renderBrowser once a grant lands.
   const downloadAllBtn = el("button", { class: "primary download-all", hidden: true });
+  const downloadStatus = el("div", { class: "transfer-status" });
   const toolbar = el("section", { class: "toolbar", hidden: true }, [
-    summary, search, crumbBar, table, el("div", { class: "actions" }, [downloadAllBtn]),
+    summary, search, crumbBar, updates, downloadStatus, table, el("div", { class: "actions" }, [downloadAllBtn]),
   ]);
 
   const overlay = el("dialog", {
@@ -393,7 +423,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         }
         sessionActions(...options,
           el("small", { class: "chip" }, [LEVEL_LABEL[msg.level] + " · " + LEVEL_BLURB[msg.level]]),
-          el("small", { class: "hints" }, ["Use ↑ and ↓ to select, Enter to open, / to search and Backspace to go up a folder. Use ← and → between previews."]),
+          el("small", { class: "hints" }, ["Use ↑ and ↓ to select, Space for Quick Look, Enter to open, / to search and Backspace to go up a folder. Use ← and → between previews."]),
         );
         toolbar.hidden = false;
         renderBrowser();
@@ -419,6 +449,21 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           const replacement = next.get(entry.path);
           if (!replacement || entry.rev === undefined || entry.rev !== replacement.rev ||
               entry.size !== replacement.size || entry.kind !== replacement.kind) stale.add(entry.path);
+        }
+        // Announce only a fully assembled snapshot. Legacy peers without
+        // revisions cannot identify same-size replacements.
+        const changes = changesBetween(manifest, clean);
+        if (changes.summary) {
+          const lostJump = document.activeElement === showNew && !changes.badges.size;
+          changeText.textContent = changes.summary;
+          badges = changes.badges;
+          const additions = [...badges].filter(([, label]) => label === "New");
+          targets = additions.length ? additions.map(([path]) => path) : [...badges.keys()];
+          jump = 0;
+          showNew.hidden = targets.length === 0;
+          showNew.textContent = additions.length ? "Show new ↓" : "Show updates ↓";
+          updates.hidden = false;
+          if (lostJump) dismiss.focus();
         }
         manifest = clean;
         for (const path of stale) dropCached(path);
@@ -761,10 +806,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     return row.type === "dir" ? `d:${row.path}` : `f:${row.entry.path}`;
   }
 
-  function renderBrowser(): void {
+  function renderBrowser(preserveFocus = true): void {
     if (ended) return;
     message.hidden = true;
 
+    const focused = preserveFocus ? document.activeElement : null;
+    const focusedCrumb = [...crumbBar.querySelectorAll("button")].findIndex((b) => b === focused);
     crumbBar.replaceChildren();
     crumbBar.hidden = !cwd || filterText !== "";
     const trail = crumbs(cwd);
@@ -783,11 +830,18 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       }
     });
 
+    if (focusedCrumb >= 0) {
+      (crumbBar.querySelectorAll("button")[focusedCrumb] ?? (search.hidden ? openSearch : searchInput)).focus();
+    } else if (!crumbBar.hidden) {
+      crumbBar.scrollLeft = crumbBar.scrollWidth;
+    }
+
     const direction = sortAsc ? " ↑" : " ↓";
     sortNameBtn.textContent = "Sort by name" + (sortKey === "name" ? direction : "");
     sortSizeBtn.textContent = "Sort by size" + (sortKey === "size" ? direction : "");
 
-    const focusIndex = rowNodes.findIndex((node) => node === document.activeElement);
+    const focusIndex = rowNodes.findIndex((node) => node.parentElement?.contains(focused));
+    const onSave = focused?.matches(".save-file");
     const focusRow = currentRows[focusIndex];
     currentRows = sortRows(visibleRows());
 
@@ -811,7 +865,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       message.hidden = false;
       message.textContent = filterText ? "No matching files." : "There are no files in this folder.";
       selected = -1;
-      if (focusRow && !overlayOpen) openSearch.focus();
+      if (focusRow && !overlayOpen) (search.hidden ? openSearch : searchInput).focus();
       return;
     }
 
@@ -826,7 +880,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (focusRow && !overlayOpen) {
       const index = currentRows.findIndex((row) => rowKey(row) === rowKey(focusRow));
       selected = index >= 0 ? index : Math.min(focusIndex, currentRows.length - 1);
-      rowNodes[selected]?.focus();
+      const next = rowNodes[selected];
+      const save = onSave && index >= 0 ? next?.parentElement?.querySelector<HTMLButtonElement>(".save-file") : null;
+      (save ?? next)?.focus();
     }
     applySelection(false);
     schedulePrefetch();
@@ -850,14 +906,15 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       downloadAllBtn.hidden = true;
       return;
     }
+    // A filter or manifest update must not relabel an active download.
+    if (downloading) {
+      if (inflight?.stale) downloadStatus.textContent = "";
+      return;
+    }
     const { files, filtered } = downloadScope();
     downloadAllBtn.hidden = files.length === 0;
+    downloadAllBtn.disabled = false;
     if (files.length === 0) return;
-    downloadAllBtn.disabled = downloading;
-    // While a download runs, runDownload's setLabel owns the button text (the live
-    // progress). Don't overwrite it with the idle/new-scope label; runDownload's
-    // finally repaints this once downloading clears.
-    if (downloading) return;
     const label = files.length === 1
       ? "Download " + basename(files[0]!.path)
       : filtered ? "Download matches" : "Download all";
@@ -908,7 +965,25 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     return file.path;
   }
 
-  async function runDownload(single?: FileEntry, downloadNotice?: HTMLElement): Promise<void> {
+  // The first update starts the clock after the picker. Keep per-chunk
+  // accounting separate from the much slower cadence of text updates.
+  function transferProgress(total: number, display: (text: string) => void) {
+    let start: number | undefined;
+    let last = -Infinity;
+    return (bytes: number) => {
+      const now = performance.now();
+      start ??= now;
+      if (now - last < 200 && bytes < total) return;
+      last = now;
+      const pace = estimate(bytes, total, now - start);
+      const amount = total ? Math.floor(bytes / total * 100) + "%" : fmtSize(bytes);
+      if (!pace) return display(amount);
+      const eta = pace.seconds < 60 ? pace.seconds + " s" : Math.ceil(pace.seconds / 60) + " min";
+      display(`${amount} · ${fmtSize(Math.round(pace.rate))}/s · about ${eta} left`);
+    };
+  }
+
+  async function runDownload(single?: FileEntry, viewer?: { note: HTMLElement; status: HTMLElement }): Promise<void> {
     if (downloading || !level || !levelAllows(level, "download")) return;
     const { files, prefix, filtered } = single
       ? { files: [single], prefix: "", filtered: false }
@@ -916,9 +991,15 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     if (files.length === 0) return;
     downloading = true;
     downloadAllBtn.disabled = true;
+    let active = true;
+    const progress = transferProgress(files.reduce((sum, file) => sum + file.size, 0), (text) => {
+      if (!active || ended || inflight?.stale) return;
+      downloadStatus.textContent = text;
+      if (viewer && overlay.open && overlay.contains(viewer.status)) viewer.status.textContent = text;
+    });
     const setLabel = (text: string): void => {
-      downloadAllBtn.replaceChildren(text);
-      if (single && downloadNotice) downloadNotice.textContent = text;
+      downloadAllBtn.replaceChildren(el("span", { class: "ellipsis" }, [text]));
+      if (viewer) viewer.note.textContent = text;
     };
     const picker = savePicker();
     try {
@@ -928,9 +1009,9 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
           ? "This browser saves in memory. Filter by name or open a smaller folder to select up to 64 MiB."
           : "This browser saves in memory. Use a browser with direct disk saving for files over 64 MiB.");
       }
-      if (picker) await streamToDisk(picker, files, prefix, filtered, setLabel);
-      else await bundleInMemory(files, prefix, filtered, setLabel);
-      if (single && downloadNotice) downloadNotice.textContent = picker ? "Saved to disk." : "Download started.";
+      if (picker) await streamToDisk(picker, files, prefix, filtered, setLabel, progress);
+      else await bundleInMemory(files, prefix, filtered, setLabel, progress);
+      if (viewer) viewer.note.textContent = picker ? "Saved to disk." : "Download started.";
     } catch (err) {
       // A dismissed save dialog isn't a failure; anything else is worth showing
       // (unless a disconnect already replaced the message).
@@ -939,9 +1020,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         message.textContent = err instanceof ClosingFile
           ? err.message
           : `Download failed: ${(err as Error).message}`;
-        if (single && downloadNotice) downloadNotice.textContent = message.textContent;
+        if (viewer) viewer.note.textContent = message.textContent;
       }
     } finally {
+      active = false;
+      downloadStatus.textContent = "";
+      if (viewer) viewer.status.textContent = "";
       downloading = false;
       if (!ended) updateDownloadAll();
     }
@@ -971,6 +1055,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     prefix: string,
     filtered: boolean,
     setLabel: (text: string) => void,
+    progress: (bytes: number) => void,
   ): Promise<void> {
     const single = files.length === 1;
     const suggestedName = single ? safeName(basename(files[0]!.path)) : safeName(`${zipStem(filtered)}.zip`);
@@ -982,17 +1067,26 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     }
     const writable = await handle.createWritable();
     const write: ZipWrite = (chunk) => diskStep(writable.write(chunk));
+    // Count only successful payload writes, never ZIP headers or directory data.
+    let written = 0;
+    const payload = (sink: ZipWrite): ZipWrite => async (chunk) => {
+      const bytes = chunk.byteLength;
+      await sink(chunk);
+      written += bytes;
+      progress(written);
+    };
     try {
+      progress(0);
       if (single) {
         setLabel("Downloading…");
-        await streamFile(currentFile(files[0]!), write);
+        await streamFile(currentFile(files[0]!), payload(write));
       } else {
         const zip = new ZipStream(write);
         for (let i = 0; i < files.length; i += 1) {
           setLabel(`Downloading ${i + 1}/${files.length}…`);
           const file = files[i]!;
           await zip.addFile(file.path.slice(prefix.length), file.size);
-          await streamFile(currentFile(file), (chunk) => zip.writeChunk(chunk));
+          await streamFile(currentFile(file), payload((chunk) => zip.writeChunk(chunk)));
           await zip.closeFile();
         }
         await zip.finish();
@@ -1017,10 +1111,20 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     prefix: string,
     filtered: boolean,
     setLabel: (text: string) => void,
+    progress: (bytes: number) => void,
   ): Promise<void> {
+    let completed = 0;
+    progress(0);
+    const fetchBlob = async (file: FileEntry) => {
+      const { blob } = await requestFile(currentFile(file), "download", "user", (bytes) => progress(completed + bytes));
+      // A cache hit resolves without a progress callback.
+      completed += blob.size;
+      progress(completed);
+      return blob;
+    };
     if (files.length === 1) {
       setLabel("Downloading…");
-      const { blob } = await requestFile(currentFile(files[0]!), "download", "user");
+      const blob = await fetchBlob(files[0]!);
       saveBlob(blob, basename(files[0]!.path));
       return;
     }
@@ -1028,7 +1132,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     for (let i = 0; i < files.length; i += 1) {
       setLabel(`Zipping ${i + 1}/${files.length}…`);
       const file = files[i]!;
-      const { blob } = await requestFile(currentFile(file), "download", "user");
+      const blob = await fetchBlob(file);
       entries.push({ name: file.path.slice(prefix.length), data: new Uint8Array(await blob.arrayBuffer()) });
     }
     saveBlob(new Blob([createZip(entries)], { type: "application/zip" }), `${zipStem(filtered)}.zip`);
@@ -1075,6 +1179,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
   // The preview and download buttons are siblings so Enter and Space can only
   // invoke one action. Only the sender's grant can enable a direct download.
   function renderRow(row: Row): { line: HTMLElement; open: HTMLButtonElement } {
+    const badge = row.type === "file" ? badges.get(row.entry.path) : null;
     const locked = row.type === "file" && level === "view" && !PREVIEWABLE.has(row.entry.kind);
     const open = el("button", {
       class: "filerow clickable" + (locked ? " locked" : ""),
@@ -1083,6 +1188,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     }, [
       row.type === "dir" ? icon("folder") : null,
       el("span", { class: "name path", dir: "auto" }, [row.name]),
+      badge ? el("span", { class: "change-badge " + badge.toLowerCase() }, [badge]) : null,
       el("span", { class: "size" }, [fmtSize(row.type === "file" ? row.entry.size : row.size)]),
     ]);
     const line = el("div", { class: "file" }, [open]);
@@ -1245,11 +1351,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     const body = el("div", { class: "overlay-body" });
     const bar = el("div", { class: "bar" });
     const progress = el("div", { class: "progress", hidden: true }, [bar]);
+    const status = el("div", { class: "transfer-status" });
     const note = el("p", { class: "viewer-note", role: "status" });
 
     overlay.replaceChildren(
       el("div", { class: "dialog-head overlay-head" }, [nameLabel, closeButton]),
-      progress, note, body,
+      progress, status, note, body,
       el("div", { class: "actions" }, [downloadButton, sizeLabel, navigation]),
     );
     overlay.hidden = false;
@@ -1271,12 +1378,14 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       // Invalidate any in-flight preview load so its .then() can't render into
       // the now-detached body or create object URLs after the release below.
       token++;
+      status.textContent = "";
+      progress.hidden = true;
       body.replaceChildren();
       preview?.abort();
       document.removeEventListener("keydown", onKeys);
       closeViewer = () => {};
       syncViewer = () => {};
-      (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? openSearch).focus();
+      (restoreFocus?.isConnected ? restoreFocus : rowNodes[selected] ?? (search.hidden ? openSearch : searchInput)).focus();
     };
     closeButton.addEventListener("click", () => closeViewer());
     overlay.onclick = (e) => {
@@ -1289,7 +1398,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     // switch, backdrop click) and the viewer keys must keep working.
     const onKeys = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLMediaElement && e.key !== "Escape") return;
-      if (e.key === "Escape") closeViewer();
+      if (e.key === "Escape" || (e.key === " " && e.target === nameLabel)) closeViewer();
       else if (e.key === "ArrowLeft") show(index - 1);
       else if (e.key === "ArrowRight") show(index + 1);
       else return;
@@ -1299,17 +1408,12 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
     prevButton.addEventListener("click", () => show(index - 1));
     nextButton.addEventListener("click", () => show(index + 1));
 
-    const onProgress = (received: number, expected: number) => {
-      const pct = expected > 0 ? Math.min(100, (received / expected) * 100) : 0;
-      bar.style.width = `${pct.toFixed(1)}%`;
-    };
-
     if (downloadButton) {
       downloadButton.addEventListener("click", () => {
         const entry = list[index];
         if (!entry) return;
         downloadButton.disabled = true;
-        void runDownload(entry, note).finally(() => {
+        void runDownload(entry, { note, status }).finally(() => {
           downloadButton.disabled = false;
         });
       });
@@ -1345,6 +1449,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       preview?.abort();
       body.replaceChildren();
       note.textContent = "";
+      status.textContent = "";
       bar.style.width = "0%";
       body.scrollTop = overlay.scrollTop = 0;
       overlay.dataset.kind = entry.kind;
@@ -1370,12 +1475,25 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
       const { signal } = preview;
       const instant = blobCache.has(entry.path);
       progress.hidden = instant;
-      if (!instant) body.append(skeletonFor(entry.kind));
+      const report = transferProgress(entry.size, (text) => {
+        if (mine === token && !downloading) status.textContent = text;
+      });
+      if (!instant) {
+        report(0);
+        body.append(skeletonFor(entry.kind));
+      }
+      const onProgress: Transfer["onProgress"] = (received, expected) => {
+        if (mine !== token) return;
+        report(received);
+        const pct = expected > 0 ? Math.min(100, (received / expected) * 100) : 0;
+        bar.style.width = `${pct.toFixed(1)}%`;
+      };
 
       requestFile(entry.path, "preview", "user", onProgress)
         .then((result) => {
           if (mine !== token) return; // user already moved on
           progress.hidden = true;
+          if (!downloading) status.textContent = "";
           const mount = el("div", { class: "overlay-body" });
           body.replaceChildren(mount);
           return renderPreview(mount, entry.kind, name, result.blob, signal);
@@ -1392,6 +1510,7 @@ export function mountReceiver(root: HTMLElement, shareId: string, token: string)
         .catch((err: Error) => {
           if (mine !== token) return;
           progress.hidden = true;
+          if (!downloading) status.textContent = "";
           body.replaceChildren();
           note.textContent = err.message;
         });
